@@ -19,13 +19,22 @@ from pathlib import Path
 
 
 def _render_pdf(input_path: str, out_dir: Path, dpi: int = 300) -> int:
-    from pdf2image import convert_from_path
+    # Render one page at a time with PyMuPDF. The old pdf2image.convert_from_path()
+    # materialized every page as an in-memory PIL image at once, so a large book
+    # (a 449-page PDF ≈ 11GB of pixels) exhausted RAM and got OOM-killed. Streaming
+    # one pixmap per page caps memory at ~one page regardless of length — the same
+    # approach step1_split.py already uses for the scanned fast-path.
+    import fitz  # PyMuPDF
 
-    print(f"[step1.5] rendering PDF at {dpi} DPI → {out_dir}", file=sys.stderr)
-    images = convert_from_path(input_path, dpi=dpi)
-    for i, img in enumerate(images):
-        img.save(out_dir / f"{i+1:04d}.png", "PNG")
-    return len(images)
+    mat = fitz.Matrix(dpi / 72, dpi / 72)
+    doc = fitz.open(input_path)
+    page_count = doc.page_count
+    print(f"[step1.5] rendering {page_count}-page PDF at {dpi} DPI → {out_dir}", file=sys.stderr)
+    for i in range(page_count):
+        page = doc.load_page(i)
+        page.get_pixmap(matrix=mat).save(str(out_dir / f"{i+1:04d}.png"))
+    doc.close()
+    return page_count
 
 
 def _render_pptx(input_path: str, out_dir: Path) -> int:
