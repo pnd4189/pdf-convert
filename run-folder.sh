@@ -37,6 +37,8 @@
 #          PDF_FALLBACK     alt agy model     (default: ""  → just retry same model)
 #          PDF_MAX_RETRIES  retries per file  (default: 10)
 #          PDF_TIMEOUT      agy print timeout (default: 3h)
+#          PDF_MEM_CAP      RAM cap for the agy vision tree   (default: 16G)
+#          PDF_PREP_MEM_CAP RAM cap for prepare (docling/render) (default: 8G)
 #          PDF_DRYRUN       =1 → print the agy command instead of running it
 
 set -uo pipefail
@@ -45,6 +47,8 @@ MODEL="${PDF_MODEL:-Gemini 3.1 Pro (High)}"
 FALLBACK="${PDF_FALLBACK:-}"
 MAX_RETRIES="${PDF_MAX_RETRIES:-10}"
 TIMEOUT="${PDF_TIMEOUT:-3h}"
+MEM_CAP="${PDF_MEM_CAP:-16G}"
+PREP_MEM_CAP="${PDF_PREP_MEM_CAP:-8G}"
 DRYRUN="${PDF_DRYRUN:-0}"
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -75,6 +79,26 @@ s = "".join(c for c in s if not unicodedata.combining(c))
 s = re.sub(r"[^A-Za-z0-9]+", "_", s).strip("_").lower()
 print(s or "doc")
 PY
+}
+
+# mem_scope <cap> <cmd...> — run a command inside a kernel-enforced cgroup RAM
+# cap (transient systemd user scope). Vision on big books fans out subagents
+# that each hold page images; unbounded, that swap-thrashed and froze the whole
+# machine (2 hard freezes on 2026-07-13 during an 860-page file). With the cap,
+# the kernel OOM-kills just this process tree; the machine stays up and the
+# retry loop resumes the file with the pages already written. MemorySwapMax=0
+# forbids the swap-thrash path entirely — die fast, never hang the box.
+# If systemd-run is unavailable, run uncapped rather than not at all.
+MEM_SCOPE_OK=0
+systemd-run --user --scope --quiet -p MemoryMax=64M /bin/true 2>/dev/null && MEM_SCOPE_OK=1
+[ "$MEM_SCOPE_OK" = "1" ] || echo "⚠ systemd-run không khả dụng — chạy KHÔNG có RAM cap (nguy cơ treo máy trên file lớn)." >&2
+mem_scope() {
+  local cap="$1"; shift
+  if [ "$MEM_SCOPE_OK" = "1" ]; then
+    systemd-run --user --scope --quiet -p "MemoryMax=$cap" -p MemorySwapMax=0 "$@"
+  else
+    "$@"
+  fi
 }
 
 # Pre-flight: fail loud if a pinned model no longer exists in agy (Google renames
@@ -123,7 +147,7 @@ run_vision() {
     echo "   DRYRUN: agy -p '<vision prompt for $slug>' --model '$model' --print-timeout $TIMEOUT --dangerously-skip-permissions --add-dir '$REPO_DIR' --add-dir '$FOLDER' --add-dir /tmp --add-dir '$OUT_DIR'"
     return 0
   fi
-  agy -p "$prompt" \
+  mem_scope "$MEM_CAP" agy -p "$prompt" \
     --model "$model" \
     --print-timeout "$TIMEOUT" \
     --dangerously-skip-permissions \
@@ -206,7 +230,8 @@ for file in "${PDFS[@]}"; do
     continue
   fi
 
-  manifest="$(PDF_CONVERT_SOURCE_SCRIPT_DIR="$SCRIPTS" bash "$SCRIPTS/prepare_native_workspace.sh" \
+  manifest="$(PDF_CONVERT_SOURCE_SCRIPT_DIR="$SCRIPTS" mem_scope "$PREP_MEM_CAP" \
+                bash "$SCRIPTS/prepare_native_workspace.sh" \
                 "$file" --name "$slug" --keep-temp | tail -n1)"
   if [ -z "$manifest" ] || [ ! -s "$manifest" ]; then
     echo "❌ $tag — prepare_native_workspace.sh không tạo được manifest." >&2
