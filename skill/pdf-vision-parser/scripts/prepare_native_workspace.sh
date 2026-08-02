@@ -58,14 +58,38 @@ fi
 if [[ -z "$OUTPUT_NAME" ]]; then
     OUTPUT_NAME="$(basename "${INPUT_FILE%.*}")"
 fi
+FILE_EXT="${INPUT_FILE##*.}"
+FILE_EXT="${FILE_EXT,,}"
+if [[ "$FILE_EXT" == "pdf" && ! "$OUTPUT_NAME" =~ ^[A-Za-z0-9._-]{1,48}$ ]]; then
+    echo "ERROR: safe PDF output name must be 1-48 ASCII letters, digits, dot, underscore, or hyphen." >&2
+    exit 1
+fi
 
-TEMP_BASE="/tmp/pdf_convert_${OUTPUT_NAME}"
+if [[ "$FILE_EXT" == "pdf" && -z "${PDF_CONVERT_TEMP_ROOT:-}" ]]; then
+    echo "ERROR: PDF_CONVERT_TEMP_ROOT is required for safe PDF preparation; refusing /tmp fallback." >&2
+    exit 1
+fi
+TEMP_ROOT="${PDF_CONVERT_TEMP_ROOT:-/tmp}"
+if [[ "$TEMP_ROOT" != /* ]]; then
+    echo "ERROR: PDF_CONVERT_TEMP_ROOT must be absolute." >&2
+    exit 1
+fi
+mkdir -p "$TEMP_ROOT"
+if [[ "$FILE_EXT" == "pdf" ]]; then
+    if [[ -L "$TEMP_ROOT" || "$(stat -c '%u' "$TEMP_ROOT")" != "$EUID" ]]; then
+        echo "ERROR: PDF_CONVERT_TEMP_ROOT must be a real directory owned by the invoking user." >&2
+        exit 1
+    fi
+    if [[ "$(stat -c '%a' "$TEMP_ROOT")" != "700" ]]; then
+        echo "ERROR: PDF_CONVERT_TEMP_ROOT must be private (0700)." >&2
+        exit 1
+    fi
+fi
+TEMP_BASE="${TEMP_ROOT%/}/pdf_convert_${OUTPUT_NAME}"
 TEMP_PNG="${TEMP_BASE}/temp_png"
 TEMP_MD="${TEMP_BASE}/temp_md"
 mkdir -p "$TEMP_PNG" "$TEMP_MD"
 
-FILE_EXT="${INPUT_FILE##*.}"
-FILE_EXT="${FILE_EXT,,}"
 IS_EPUB=false
 [[ "$FILE_EXT" == "epub" ]] && IS_EPUB=true
 
@@ -73,6 +97,107 @@ echo "[prepare_native] input: $INPUT_FILE (format: $FILE_EXT)" >&2
 echo "[prepare_native] output name: $OUTPUT_NAME" >&2
 echo "[prepare_native] workspace: $TEMP_BASE" >&2
 echo "[prepare_native] mode: ACTIVE_GEMINI_CLI_MODEL_ONLY (no subprocess Gemini/API)" >&2
+
+# PDF preparation is deliberately metadata-only. The safe supervisor renders
+# one declared slice later through step1.5_render_pages.py, so preparation can
+# never create a document-wide PNG set or reach the Docling PDF route.
+if [[ "$FILE_EXT" == "pdf" ]]; then
+    if ! python_has_module "$FITZ_PYTHON" fitz; then
+        echo "ERROR: PyMuPDF (fitz) is required for bounded PDF preparation." >&2
+        exit 1
+    fi
+    OUTPUT_DIR="${PDF_OUTPUT_DIR:-$PWD/pdf-convert-output}"
+    mkdir -p "$OUTPUT_DIR"
+    MANIFEST="${TEMP_BASE}/native_manifest.json"
+    "$FITZ_PYTHON" - "$INPUT_FILE" "$OUTPUT_NAME" "$TEMP_BASE" "$TEMP_PNG" "$TEMP_MD" "$OUTPUT_DIR" > "$MANIFEST" <<'PY'
+import hashlib
+import json
+import math
+import os
+import sys
+from pathlib import Path
+import fitz
+
+source, output_name, workspace, png_dir, md_dir, output_dir = sys.argv[1:]
+source_path = Path(source).resolve()
+stat = source_path.stat()
+digest = hashlib.sha256()
+with source_path.open("rb") as handle:
+    for block in iter(lambda: handle.read(1024 * 1024), b""):
+        digest.update(block)
+
+document = fitz.open(source_path)
+try:
+    pages = []
+    largest_300 = 0
+    for index, page in enumerate(document):
+        if index >= 1_024:
+            raise SystemExit("ERROR: PDF metadata exceeds the 1,024-page safety bound")
+        width, height = float(page.rect.width), float(page.rect.height)
+        pixels_300 = math.ceil(width * 300 / 72) * math.ceil(height * 300 / 72)
+        largest_300 = max(largest_300, pixels_300)
+        pages.append({"source_page": index + 1, "page_id": index,
+                      "width_points": width, "height_points": height})
+finally:
+    document.close()
+
+pixel_budget = int(os.environ.get("PDF_RENDER_PIXEL_BUDGET", "20000000"))
+slice_pixel_budget = int(os.environ.get("PDF_RENDER_SLICE_PIXEL_BUDGET", "40000000"))
+if pixel_budget <= 0 or slice_pixel_budget <= 0:
+    raise SystemExit("ERROR: render pixel budgets must be positive")
+if stat.st_size > 200_000_000 or largest_300 > pixel_budget:
+    dpi, slice_size, reason = 200, 1, "large_file_or_extreme_page"
+elif stat.st_size > 50_000_000 or len(pages) > 200:
+    dpi, slice_size, reason = 250, 2, "large_or_long_document"
+else:
+    dpi, slice_size, reason = 300, 4, "normal_document"
+largest_pixels = max((math.ceil(p["width_points"] * dpi / 72) * math.ceil(p["height_points"] * dpi / 72) for p in pages), default=0)
+quality_warning = None
+if dpi == 200 and largest_pixels > pixel_budget:
+    dpi = 150
+    largest_pixels = max((math.ceil(p["width_points"] * dpi / 72) * math.ceil(p["height_points"] * dpi / 72) for p in pages), default=0)
+    reason, quality_warning = "large_page_200_to_150_dpi", "reduced_to_150_dpi_for_pixel_budget"
+if largest_pixels > pixel_budget:
+    raise SystemExit(f"ERROR: one PDF page exceeds the {pixel_budget}-pixel safe render budget at {dpi} DPI")
+slice_size = max(1, min(slice_size, slice_pixel_budget // max(largest_pixels, 1)))
+
+slices = []
+for start in range(1, len(pages) + 1, slice_size):
+    end = min(len(pages), start + slice_size - 1)
+    slices.append({"slice_id": f"slice-{start:04d}-{end:04d}", "source_page_start": start,
+                   "source_page_end": end, "page_id_start": start - 1, "page_id_end": end - 1})
+
+print(json.dumps({
+    "version": 2,
+    "mode": "safe_pdf_metadata_only",
+    "pdf_vision_only": True,
+    "skip_visual_audit": True,
+    "skip_native_extraction": False,
+    "input_file": str(source_path),
+    "source_basename": source_path.name,
+    "source_sha256": digest.hexdigest(),
+    "source_bytes": stat.st_size,
+    "output_name": output_name,
+    "workspace": workspace,
+    "png_dir": png_dir,
+    "md_dir": md_dir,
+    "canonical_md_dir": md_dir,
+    "pages": [page["source_page"] for page in pages],
+    "page_count": len(pages),
+    "page_mapping": pages,
+    "slices": slices,
+    "render_profile": {"dpi": dpi, "slice_size": slice_size, "pixel_budget": pixel_budget,
+                       "slice_pixel_budget": slice_pixel_budget,
+                       "largest_page_pixels": largest_pixels, "reason": reason,
+                       "quality_warning": quality_warning},
+    "visual_candidates": [],
+    "output_json": str((Path(output_dir).resolve() / f"{output_name}.json")),
+}, ensure_ascii=False, indent=2))
+PY
+    echo "[prepare_native] READY (metadata only): $MANIFEST" >&2
+    echo "$MANIFEST"
+    exit 0
+fi
 
 if [[ "$FILE_EXT" == "pdf" && "$FAST_MODE" == "false" ]]; then
     if python_has_module "$FITZ_PYTHON" fitz; then

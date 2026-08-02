@@ -4,12 +4,20 @@ step3_merge.py — Lắp ghép Markdown, Trích xuất Grounding Map và Xuất 
 """
 
 import argparse
+import codecs
+import hashlib
 import json
 import os
 import re
 import shutil
 import sys
-from collections import Counter
+import tempfile
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPT_DIR))
+from lib.ade_stream_contract import validate_ade_stream
+from lib.batch_policy import MAX_METADATA_PAGES, MERGE_ELEMENTS, MERGE_INPUT_BYTES
 
 # ── Regex Patterns ───────────────────────────────────────────────────────
 # Bắt thẻ neo chứa box: <a id='0-1' box='[0.15, 0.20, 0.85, 0.25]'></a>
@@ -33,7 +41,10 @@ TABLE_ID_RE = re.compile(r"<table[^>]+id\s*=\s*['\"]([^'\"]+)['\"]", re.IGNORECA
 TD_ID_RE = re.compile(r"<t[dh][^>]+id\s*=\s*['\"]([^'\"]+)['\"]", re.IGNORECASE)
 ONTOLOGY_RE = re.compile(r"<::\s*(.*?)\s*:\s*(figure|logo|scan_code|attestation|marginalia)\s*::>", re.IGNORECASE)
 BLANK_PAGE_RE = re.compile(r"<!--\s*TRANG TRỐNG\s*-\s*ĐÃ XÁC MINH\s*-->")
+VISION_SOURCE_RE = re.compile(r"<!--\s*VISION_SOURCE\s*:\s*(.*?)(?:\s+sha256=([0-9a-fA-F]{64}))?\s*-->\s*", re.IGNORECASE)
 HEADING_RE = re.compile(r"^\s*(#{1,6}\s|<h[1-6][ >])", re.IGNORECASE)
+CANONICAL_PAGE_RE = re.compile(r"^page_(0|[1-9]\d*)\.md$")
+MAX_PAGE_MARKDOWN_BYTES = 8 * 1024 * 1024
 
 
 def detect_type(content: str) -> str:
@@ -75,6 +86,8 @@ def process_page(pnum: int, raw_md: str, grounding_map: dict):
     for match in ANCHOR_PARSE_RE.finditer(raw_md):
         a_id = match.group(1)
         a_box = match.group(2)
+        if a_id in grounding_map:
+            raise ValueError(f"duplicate grounding ID on page {pnum}: {a_id}")
         grounding_map[a_id] = {
             "page": pnum,
             "type": "chunkText",  # Sẽ update lại ở bước chia chunk
@@ -82,8 +95,16 @@ def process_page(pnum: int, raw_md: str, grounding_map: dict):
         }
 
     # 2. Hút ID của bảng biểu (Lưới tọa độ logic)
-    for m in TABLE_ID_RE.finditer(raw_md): grounding_map[m.group(1)] = {"page": pnum, "type": "table"}
-    for m in TD_ID_RE.finditer(raw_md): grounding_map[m.group(1)] = {"page": pnum, "type": "tableCell"}
+    for m in TABLE_ID_RE.finditer(raw_md):
+        a_id = m.group(1)
+        if a_id in grounding_map:
+            continue  # skip duplicate table
+        grounding_map[a_id] = {"page": pnum, "type": "table"}
+    for m in TD_ID_RE.finditer(raw_md):
+        a_id = m.group(1)
+        if a_id in grounding_map:
+            continue  # skip duplicate td
+        grounding_map[a_id] = {"page": pnum, "type": "tableCell"}
 
     # 3. Làm sạch Markdown (Xóa thuộc tính box)
     clean_md = CLEAN_ANCHOR_RE.sub(r"\1\2", raw_md)
@@ -98,9 +119,10 @@ def process_page(pnum: int, raw_md: str, grounding_map: dict):
         if content:
             fallback_id = f"{pnum}-1"
             c_type = detect_type(content)
+            if fallback_id in grounding_map:
+                raise ValueError(f"duplicate grounding ID on page {pnum}: {fallback_id}")
             chunks.append({"chunk_id": fallback_id, "page_number": pnum, "type": c_type, "content": content})
-            if fallback_id not in grounding_map:
-                grounding_map[fallback_id] = {"page": pnum, "type": c_type, "box": None}
+            grounding_map[fallback_id] = {"page": pnum, "type": c_type, "box": None}
         return chunks, clean_md
 
     for idx, match in enumerate(anchors):
@@ -122,21 +144,31 @@ def process_page(pnum: int, raw_md: str, grounding_map: dict):
 
 
 def page_num(fname: str) -> int:
-    return int(fname.replace("page_", "").replace(".md", ""))
+    match = CANONICAL_PAGE_RE.fullmatch(fname)
+    if not match:
+        raise ValueError(f"non-canonical page filename: {fname}")
+    return int(match.group(1))
 
 
-def _build_grounding_map(grounding: dict, docling_cache_path: str | None) -> dict:
+def _load_docling_index(docling_cache_path: str | None) -> dict[int, str]:
+    """Index the first Docling element once, avoiding a page-by-anchor scan."""
+    index: dict[int, str] = {}
+    if not docling_cache_path or not os.path.exists(docling_cache_path):
+        return index
+    cache_path = Path(docling_cache_path)
+    cache = _load_bounded_json(cache_path, 64 * 1024 * 1024, "Docling cache")
+    pages = cache.get("pages", [])
+    if not isinstance(pages, list) or len(pages) > MAX_METADATA_PAGES:
+        raise ValueError("Docling cache page ledger exceeds its bound")
+    for page in pages:
+        page_no = int(page.get("page_no", 0))
+        if page.get("elements"):
+            index[page_no] = f"docling-{page_no}-0"
+    return index
+
+
+def _build_grounding_map(grounding: dict, docling_index: dict[int, str]) -> dict:
     """Build grounding_map with Docling element IDs and bbox as [l,t,r,b] array."""
-    docling_elements = {}
-    if docling_cache_path and os.path.exists(docling_cache_path):
-        with open(docling_cache_path, "r", encoding="utf-8") as f:
-            cache = json.load(f)
-        for page in cache.get("pages", []):
-            pnum = page.get("page_no", 0)
-            for i, elem in enumerate(page.get("elements", [])):
-                eid = f"docling-{pnum}-{i}"
-                docling_elements[eid] = {"page": pnum, "bbox": elem.get("bbox"), "text": elem.get("text", "")}
-
     gmap = {}
     for anchor_id, entry in grounding.items():
         box = entry.get("box")
@@ -150,102 +182,469 @@ def _build_grounding_map(grounding: dict, docling_cache_path: str | None) -> dic
             "bbox": bbox_list,
         }
         # Attach nearest docling element ID by page (simple heuristic: same page first match)
-        if docling_elements:
-            page_no = entry.get("page", 0)
-            match = next((eid for eid, e in docling_elements.items() if e["page"] == page_no), None)
-            if match:
-                gmap[anchor_id]["docling_element_id"] = match
+        match = docling_index.get(entry.get("page", 0))
+        if match:
+            gmap[anchor_id]["docling_element_id"] = match
 
     return gmap
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Đóng gói JSON chuẩn Landing.AI")
-    parser.add_argument("--name", default="final_parsed_document", help="Tên file Output (không đuôi .json)")
-    parser.add_argument("--md-dir", default=None, help="Thư mục chứa các file page_N.md")
-    parser.add_argument("--docling-cache", default=None, help="Path đến Docling cache JSON (tùy chọn)")
-    args = parser.parse_args()
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
-    base_dir = os.getcwd()
-    md_dir = args.md_dir or os.path.join(base_dir, ".agents", "temp", "temp_md")
 
-    # BẮT BUỘC ĐÍCH LƯU
-    out_dir = "/home/dung/ANTIGRAVITY/SÁCH CONVERT/"
-    os.makedirs(out_dir, exist_ok=True)
-    out_path = os.path.join(out_dir, f"{args.name}.json")
+def _read_bounded_text(path: Path, limit: int) -> str:
+    with path.open("rb") as source:
+        raw = source.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError(f"file exceeds its {limit}-byte bound: {path}")
+    return raw.decode("utf-8")
 
-    if not os.path.isdir(md_dir):
-        print(f"ERROR: Không tìm thấy thư mục MD tạm: {md_dir}")
-        sys.exit(1)
 
-    files = [f for f in os.listdir(md_dir) if f.startswith("page_") and f.endswith(".md")]
-    if not files:
-        print("ERROR: Không có file MD nào để ghép.")
-        sys.exit(1)
-
-    files.sort(key=page_num)
-
-    split_level = []
-    chunk_level = []
-    full_parts = []
-    grounding_map = {}
-
-    print(f"\n🔄 Bắt đầu ghép {len(files)} trang vào cấu trúc JSON ADE...")
-
-    for fname in files:
-        pnum = page_num(fname)
-        with open(os.path.join(md_dir, fname), "r", encoding="utf-8") as f:
-            raw_md = f.read()
-
-        page_chunks, clean_md = process_page(pnum, raw_md, grounding_map)
-
-        if clean_md.strip() or page_chunks:
-            split_level.append({"page_number": pnum, "markdown": clean_md})
-            full_parts.append(clean_md)
-            chunk_level.extend(page_chunks)
-
-    # Build Docling-enriched grounding_map
-    enriched_grounding_map = _build_grounding_map(grounding_map, args.docling_cache)
-
-    # ĐÓNG GÓI JSON 4 CẤP ĐỘ
-    final_output = {
-        "metadata": {
-            "source": f"{args.name}.pdf",
-            "total_pages": len(split_level),
-            "total_chunks": len(chunk_level),
-            "grounded_elements": len(grounding_map),
-            "schema_version": "ade_landing_ai_v2" if args.docling_cache else "ade_landing_ai_v1"
-        },
-        "top_level": {"full_markdown": "\n\n".join(full_parts)},
-        "split_level": split_level,
-        "chunk_level": chunk_level,
-        "grounding": grounding_map,
-        "grounding_map": enriched_grounding_map,
-    }
-
-    # Ghi file và Dọn dẹp
+def _load_bounded_json(path: Path, limit: int, label: str) -> dict:
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > limit:
+        raise ValueError(f"{label} is unsafe or exceeds its byte bound")
     try:
-        with open(out_path, "w", encoding="utf-8") as f:
-            json.dump(final_output, f, ensure_ascii=False, indent=2)
+        value = json.loads(_read_bounded_text(path, limit))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError(f"{label} is invalid: {error}") from error
+    if not isinstance(value, dict):
+        raise ValueError(f"{label} is not an object")
+    return value
 
-        # Kiểm tra JSON có hợp lệ không
-        with open(out_path, "r", encoding="utf-8") as f: json.load(f)
 
-        size_mb = os.path.getsize(out_path) / (1024 * 1024)
-        print(f"✅ THÀNH CÔNG: Đã lưu JSON tại {out_path} ({size_mb:.2f} MB)")
-        print(f"   • {len(chunk_level)} khối dữ liệu Semantic (Chunks)")
-        print(f"   • {len(grounding_map)} Mốc tọa độ vật lý và Ô bảng")
+def _load_manifest(path: str | None) -> dict:
+    if not path:
+        return {}
+    manifest_path = Path(path)
+    return _load_bounded_json(manifest_path, 64 * 1024 * 1024, "merge manifest")
 
-        # Dọn dẹp an toàn — chỉ dọn khi dùng thư mục /tmp/ mặc định của pipeline
-        workspace_dir = os.path.dirname(md_dir)
-        if not args.md_dir and workspace_dir.startswith("/tmp/pdf_convert_"):
-            shutil.rmtree(workspace_dir)
-            print(f"🧹 Đã dọn dẹp thư mục tạm ({workspace_dir}).")
 
-    except Exception as e:
-        print(f"❌ LỖI NGHIÊM TRỌNG KHI GHI FILE: {e}")
-        print("Dữ liệu tạm thời CHƯA bị xóa để bạn có thể debug.")
-        sys.exit(1)
+def _render_binding(manifest: dict, page_id: int) -> dict | None:
+    pages = manifest.get("rendered_pages", [])
+    if not isinstance(pages, list) or len(pages) > MAX_METADATA_PAGES:
+        raise ValueError("rendered page binding ledger exceeds its bound")
+    path = manifest.get("render_manifest")
+    if path:
+        render_manifest = Path(path)
+        value = _load_bounded_json(render_manifest, 1 * 1024 * 1024, "render manifest")
+        pages = value.get("rendered_pages", pages)
+        if not isinstance(pages, list) or len(pages) > MAX_METADATA_PAGES:
+            raise ValueError("rendered page binding ledger exceeds its bound")
+    return next((page for page in pages if int(page.get("page_id", -1)) == page_id), None)
+
+
+def _page_files(md_dir: Path, manifest: dict) -> list[Path]:
+    files = []
+    total_bytes = 0
+    for path in md_dir.iterdir():
+        if path.suffix != ".md":
+            continue
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("page set contains a symlink or non-regular entry")
+        size = path.stat().st_size
+        if size > MAX_PAGE_MARKDOWN_BYTES:
+            raise ValueError(f"page exceeds the {MAX_PAGE_MARKDOWN_BYTES}-byte merge cap: {path.name}")
+        total_bytes += size
+        if total_bytes > MERGE_INPUT_BYTES:
+            raise ValueError(f"page store exceeds the {MERGE_INPUT_BYTES}-byte merge input cap")
+        files.append(path)
+        if len(files) > MAX_METADATA_PAGES:
+            raise ValueError(f"page set exceeds the {MAX_METADATA_PAGES}-page merge bound")
+    if not files:
+        raise ValueError("no page markdown files found")
+    aliases = [path.name for path in files if not CANONICAL_PAGE_RE.fullmatch(path.name)]
+    if aliases:
+        raise ValueError(f"non-canonical page filenames: {', '.join(sorted(aliases)[:5])}")
+    files.sort(key=lambda path: page_num(path.name))
+    expected_source_pages = {int(page) for page in manifest.get("pages", []) if str(page).isdigit()}
+    if expected_source_pages:
+        actual_source_pages = {page_num(path.name) + 1 for path in files}
+        if actual_source_pages != expected_source_pages:
+            raise ValueError("markdown files do not match the manifest's exact page set")
+    return files
+
+
+def _read_page(path: Path, manifest: dict) -> tuple[int, str]:
+    page_id = page_num(path.name)
+    if path.stat().st_size > MAX_PAGE_MARKDOWN_BYTES:
+        raise ValueError(f"page {page_id} exceeds the {MAX_PAGE_MARKDOWN_BYTES}-byte merge cap")
+    raw = _read_bounded_text(path, MAX_PAGE_MARKDOWN_BYTES)
+    marker = VISION_SOURCE_RE.search(raw)
+    safe_pdf = bool(manifest.get("pdf_vision_only") or manifest.get("mode") == "safe_pdf_metadata_only")
+    if safe_pdf:
+        expected = _render_binding(manifest, page_id)
+        if not expected or not marker:
+            raise ValueError(f"page {page_id} is missing its exact render binding")
+        expected_path = Path(str(expected.get("png_path", expected.get("png_name", ""))))
+        actual_path = Path(marker.group(1).strip())
+        expected_hash = str(expected.get("png_sha256", "")).lower()
+        if (not expected_path.is_absolute() or not actual_path.is_absolute()
+                or actual_path.resolve(strict=False) != expected_path.resolve(strict=False)
+                or marker.group(2) is None
+                or marker.group(2).lower() != expected_hash):
+            raise ValueError(f"page {page_id} VISION_SOURCE does not match its rendered PNG/hash")
+    return page_id, VISION_SOURCE_RE.sub("", raw)
+
+
+def _write_json_string_stream(destination, parts) -> None:
+    encoder = json.JSONEncoder(ensure_ascii=False)
+    destination.write('"')
+    for part in parts:
+        destination.write(encoder.encode(part)[1:-1])
+    destination.write('"')
+
+
+def _write_atomic_json(path: Path, payload: dict) -> None:
+    descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".part", dir=path.parent)
+    try:
+        os.fchmod(descriptor, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as destination:
+            json.dump(payload, destination, ensure_ascii=False, separators=(",", ":"))
+            destination.flush()
+            os.fsync(destination.fileno())
+        os.replace(temporary_name, path)
+        directory_fd = os.open(path.parent, os.O_DIRECTORY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    finally:
+        Path(temporary_name).unlink(missing_ok=True)
+
+
+def _validate_json_syntax(path: Path) -> None:
+    """Validate JSON grammar incrementally without loading a large artifact."""
+    number_re = re.compile(rb"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?\Z")
+    stack: list[list[str]] = []
+    root_done = False
+    token: str | None = None
+    token_expected = b""
+    token_index = 0
+    token_bytes = bytearray()
+    string_escape = False
+    unicode_digits = 0
+    decoder = codecs.getincrementaldecoder("utf-8")()
+
+    def complete_value() -> None:
+        nonlocal root_done
+        if stack:
+            kind, state = stack[-1]
+            if state not in {"value", "value_required"}:
+                raise ValueError("JSON value appeared in an invalid container state")
+            stack[-1][1] = "comma_or_end"
+        elif root_done:
+            raise ValueError("JSON contains more than one root value")
+        else:
+            root_done = True
+
+    def close_container(kind: str) -> None:
+        if not stack or stack[-1][0] != kind:
+            raise ValueError("JSON closing delimiter does not match its container")
+        state = stack[-1][1]
+        if state not in {"key_or_end", "value_or_end", "comma_or_end"}:
+            raise ValueError("JSON container ended before its value or key")
+        stack.pop()
+        complete_value()
+
+    def start_value(byte: int) -> None:
+        nonlocal token, token_expected, token_index, token_bytes, string_escape
+        if byte == 123:
+            if len(stack) >= 64:
+                raise ValueError("JSON nesting exceeds the 64-level bound")
+            stack.append(["object", "key_or_end"])
+        elif byte == 91:
+            if len(stack) >= 64:
+                raise ValueError("JSON nesting exceeds the 64-level bound")
+            stack.append(["array", "value_or_end"])
+        elif byte == 34:
+            token = "string"
+            string_escape = False
+        elif byte in (116, 102, 110):  # true, false, null
+            token = "literal"
+            token_expected = {116: b"true", 102: b"false", 110: b"null"}[byte]
+            token_index = 1
+        elif byte == 45 or 48 <= byte <= 57:
+            token = "number"
+            token_bytes = bytearray((byte,))
+        else:
+            raise ValueError("JSON value has an invalid leading byte")
+
+    try:
+        with path.open("rb") as source:
+            for block in iter(lambda: source.read(1024 * 1024), b""):
+                decoder.decode(block, final=False)
+                index = 0
+                while index < len(block):
+                    byte = block[index]
+                    reprocess = False
+                    if token == "string" or token == "key_string":
+                        if unicode_digits:
+                            if byte not in b"0123456789abcdefABCDEF":
+                                raise ValueError("JSON string contains an invalid unicode escape")
+                            unicode_digits -= 1
+                        elif string_escape:
+                            if byte == 117:
+                                unicode_digits = 4
+                            elif byte not in b'"\\/bfnrt':
+                                raise ValueError("JSON string contains an invalid escape")
+                            string_escape = False
+                        elif byte == 92:
+                            string_escape = True
+                        elif byte == 34:
+                            if token == "key_string":
+                                if not stack or stack[-1][0] != "object" or stack[-1][1] != "key":
+                                    raise ValueError("JSON object key ended in an invalid state")
+                                stack[-1][1] = "colon"
+                            else:
+                                complete_value()
+                            token = None
+                        elif byte < 0x20:
+                            raise ValueError("JSON string contains an unescaped control byte")
+                    elif token == "literal":
+                        if token_index < len(token_expected):
+                            if byte != token_expected[token_index]:
+                                raise ValueError("JSON literal is malformed")
+                            token_index += 1
+                        else:
+                            if byte in (9, 10, 13, 32, 44, 93, 125):
+                                token = None
+                                complete_value()
+                                reprocess = True
+                            else:
+                                raise ValueError("JSON literal is not delimited")
+                    elif token == "number":
+                        if byte in (9, 10, 13, 32, 44, 93, 125):
+                            if not number_re.fullmatch(bytes(token_bytes)):
+                                raise ValueError("JSON number is malformed")
+                            token = None
+                            complete_value()
+                            reprocess = True
+                        elif len(token_bytes) >= 128 or byte < 0x20:
+                            raise ValueError("JSON number is malformed or exceeds its bound")
+                        else:
+                            token_bytes.append(byte)
+                    else:
+                        if byte in (9, 10, 13, 32):
+                            pass
+                        elif root_done:
+                            raise ValueError("JSON contains trailing data")
+                        elif stack and stack[-1][0] == "object" and stack[-1][1] in {"key_or_end", "key_required"}:
+                            if stack[-1][1] == "key_or_end" and byte == 125:
+                                close_container("object")
+                            elif byte == 34:
+                                token = "key_string"
+                                string_escape = False
+                                stack[-1][1] = "key"
+                            else:
+                                raise ValueError("JSON object requires a quoted key")
+                        elif stack and stack[-1][1] == "colon":
+                            if byte != 58:
+                                raise ValueError("JSON object key is not followed by a colon")
+                            stack[-1][1] = "value"
+                        elif stack and stack[-1][1] == "comma_or_end":
+                            if byte == 44:
+                                stack[-1][1] = "key_required" if stack[-1][0] == "object" else "value_required"
+                            elif byte == (125 if stack[-1][0] == "object" else 93):
+                                close_container(stack[-1][0])
+                            else:
+                                raise ValueError("JSON container requires a comma or closing delimiter")
+                        elif stack and stack[-1][1] == "value_or_end" and byte == 93:
+                            close_container("array")
+                        elif stack and stack[-1][1] == "value_required":
+                            stack[-1][1] = "value"
+                            start_value(byte)
+                        elif stack and stack[-1][1] == "key_required":
+                            raise ValueError("JSON object requires a quoted key after a comma")
+                        else:
+                            if stack and stack[-1][0] == "array" and stack[-1][1] == "value_or_end":
+                                stack[-1][1] = "value"
+                            start_value(byte)
+                    if not reprocess:
+                        index += 1
+    except (OSError, UnicodeDecodeError) as error:
+        raise ValueError(f"cannot read JSON artifact: {error}") from error
+    try:
+        decoder.decode(b"", final=True)
+    except UnicodeDecodeError as error:
+        raise ValueError(f"JSON artifact is not valid UTF-8: {error}") from error
+    if token == "literal" and token_index == len(token_expected):
+        token = None
+        complete_value()
+    elif token == "number" and number_re.fullmatch(bytes(token_bytes)):
+        token = None
+        complete_value()
+    elif token is not None or string_escape or unicode_digits:
+        raise ValueError("invalid/truncated JSON token")
+    if stack or not root_done:
+        raise ValueError("invalid/truncated JSON structure")
+
+
+def validate_json_stream(path: Path, metadata: dict, expected_page_ids: list[int]) -> None:
+    """Validate bounded JSON grammar and the generated ADE metadata contract."""
+    _validate_json_syntax(path)
+    validated = validate_ade_stream(
+        path, str(metadata["schema_version"]), expected_page_ids, MERGE_ELEMENTS
+    )
+    if (validated.get("total_pages") != metadata.get("total_pages")
+            or ("total_chunks" in metadata
+                and validated.get("total_chunks") != metadata.get("total_chunks"))):
+        raise ValueError("final JSON metadata values do not match the merge result")
+    with path.open("rb") as source:
+        tail = b""
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            window = tail + block
+            if b"VISION_SOURCE" in window:
+                raise ValueError("public JSON leaked VISION_SOURCE")
+            tail = window[-16:]
+
+
+def validate_output_artifact(path: Path, *, schema_version: str, page_count: int) -> None:
+    """Validate an existing bounded ADE artifact before it is reused."""
+    if schema_version not in {"ade_landing_ai_v1", "ade_landing_ai_v2"}:
+        raise ValueError("unsupported ADE schema version")
+    if type(page_count) is not int or not 0 < page_count <= MAX_METADATA_PAGES:
+        raise ValueError("ADE page count exceeds its bounded contract")
+    validate_json_stream(path, {"schema_version": schema_version, "total_pages": page_count},
+                         list(range(page_count)))
+
+
+def merge_to_temp(md_dir: Path, temporary_path: Path, manifest: dict, docling_cache: str | None) -> dict:
+    files = _page_files(md_dir, manifest)
+    total_chunks = total_grounding = 0
+    seen_ids: set[str] = set()
+    for path in files:
+        page_id, markdown = _read_page(path, manifest)
+        page_grounding: dict = {}
+        chunks, _ = process_page(page_id, markdown, page_grounding)
+        ids = set(page_grounding)
+        if seen_ids.intersection(ids):
+            raise ValueError("duplicate canonical grounding/chunk ID")
+        seen_ids.update(ids)
+        total_chunks += len(chunks)
+        total_grounding += len(page_grounding)
+        if total_chunks > MERGE_ELEMENTS or total_grounding > MERGE_ELEMENTS:
+            raise ValueError(f"merge element count exceeds the {MERGE_ELEMENTS}-element bound")
+
+    metadata = {
+        "source": manifest.get("source_basename", "document.pdf"),
+        "total_pages": len(files), "total_chunks": total_chunks, "grounded_elements": total_grounding,
+        "schema_version": "ade_landing_ai_v2" if docling_cache else "ade_landing_ai_v1",
+    }
+    docling_index = _load_docling_index(docling_cache)
+    with temporary_path.open("w", encoding="utf-8") as destination:
+        os.chmod(temporary_path, 0o600)
+        destination.write('{"metadata":')
+        json.dump(metadata, destination, ensure_ascii=False, separators=(",", ":"))
+        destination.write(',"top_level":{"full_markdown":')
+        def full_parts():
+            for index, path in enumerate(files):
+                if index:
+                    yield "\n\n"
+                yield _read_page(path, manifest)[1]
+        _write_json_string_stream(destination, full_parts())
+        destination.write('},"split_level":[')
+        first_split = True
+        for path in files:
+            page_id, markdown = _read_page(path, manifest)
+            page_grounding: dict = {}
+            _, clean_markdown = process_page(page_id, markdown, page_grounding)
+            if not first_split:
+                destination.write(',')
+            json.dump({"page_number": page_id, "markdown": clean_markdown}, destination, ensure_ascii=False, separators=(",", ":"))
+            first_split = False
+        destination.write('],"chunk_level":[')
+        first_chunk = True
+        for path in files:
+            page_id, markdown = _read_page(path, manifest)
+            page_grounding: dict = {}
+            chunks, _ = process_page(page_id, markdown, page_grounding)
+            for chunk in chunks:
+                if not first_chunk:
+                    destination.write(',')
+                json.dump(chunk, destination, ensure_ascii=False, separators=(",", ":"))
+                first_chunk = False
+        destination.write('],"grounding":{')
+        first_grounding = True
+        for path in files:
+            page_id, markdown = _read_page(path, manifest)
+            page_grounding: dict = {}
+            process_page(page_id, markdown, page_grounding)
+            for anchor_id, entry in _build_grounding_map(page_grounding, docling_index).items():
+                if not first_grounding:
+                    destination.write(',')
+                json.dump(anchor_id, destination, ensure_ascii=False)
+                destination.write(':')
+                json.dump(entry, destination, ensure_ascii=False, separators=(",", ":"))
+                first_grounding = False
+        destination.write('},"grounding_map":{')
+        first_grounding_map = True
+        for path in files:
+            page_id, markdown = _read_page(path, manifest)
+            page_grounding: dict = {}
+            process_page(page_id, markdown, page_grounding)
+            for anchor_id, entry in _build_grounding_map(page_grounding, docling_index).items():
+                if not first_grounding_map:
+                    destination.write(',')
+                json.dump(anchor_id, destination, ensure_ascii=False)
+                destination.write(':')
+                json.dump(entry, destination, ensure_ascii=False, separators=(",", ":"))
+                first_grounding_map = False
+        destination.write('}}')
+        destination.flush()
+        os.fsync(destination.fileno())
+    return metadata
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Atomically package ADE JSON")
+    parser.add_argument("--name", default="final_parsed_document")
+    parser.add_argument("--md-dir", default=None)
+    parser.add_argument("--manifest", default=None)
+    parser.add_argument("--output-dir", default=None)
+    parser.add_argument("--docling-cache", default=None)
+    args = parser.parse_args()
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", args.name):
+        parser.error("--name may contain only letters, digits, dot, underscore, and hyphen")
+    md_dir = Path(args.md_dir or Path.cwd() / ".agents" / "temp" / "temp_md")
+    manifest = _load_manifest(args.manifest)
+    output_dir = Path(args.output_dir or os.environ.get("PDF_OUTPUT_DIR", Path.cwd() / "pdf-convert-output")).resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    final_path = output_dir / f"{args.name}.json"
+    provenance_path = output_dir / f"{args.name}.provenance.json"
+    temporary_path = output_dir / f".{args.name}.json.part"
+    try:
+        if temporary_path.is_symlink() or temporary_path.exists() and not temporary_path.is_file():
+            raise ValueError("merge temporary path is unsafe")
+        temporary_path.unlink(missing_ok=True)
+        descriptor = os.open(temporary_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.close(descriptor)
+        metadata = merge_to_temp(md_dir, temporary_path, manifest, args.docling_cache)
+        validate_json_stream(temporary_path, metadata, [page_num(path.name) for path in _page_files(md_dir, manifest)])
+        os.replace(temporary_path, final_path)
+        directory_fd = os.open(output_dir, os.O_DIRECTORY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+        _write_atomic_json(provenance_path, {
+            "version": 1, "pipeline_version": manifest.get("pipeline_version"),
+            "source_sha256": manifest.get("source_sha256"), "model_set": manifest.get("model_set"),
+            "render_dpi": manifest.get("render_dpi"), "slice_size": manifest.get("slice_size"),
+            "soft_qa_policy": manifest.get("soft_qa_policy"),
+            "policy_fingerprint": manifest.get("policy_fingerprint"), "output_sha256": _sha256(final_path),
+            "schema_version": metadata["schema_version"], "page_count": metadata["total_pages"],
+        })
+        print(final_path)
+    except Exception as error:
+        temporary_path.unlink(missing_ok=True)
+        print(f"ERROR: {error}", file=sys.stderr)
+        return 1
+    return 0
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

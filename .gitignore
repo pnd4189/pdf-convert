@@ -32,6 +32,17 @@ node_modules/
 __pycache__/
 *.pyc
 *.pyo
+.pytest_cache/
+
+# Pipeline outputs and caches — regenerable, large (91 MB+)
+pdf-convert-output/
+skill/pdf-vision-parser/scripts/.cache/
+
+# Source PDFs / converted markdown dropped in the repo root by ad-hoc runs
+/*.pdf
+/*.md
+!/README.md
+!/CLAUDE.md
 
 # Backup files
 *.bak.*

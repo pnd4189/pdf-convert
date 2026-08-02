@@ -18,10 +18,12 @@ Exit codes:
 """
 
 import argparse
+import hashlib
 import json
 import os
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 # Regex chuẩn Landing.AI
@@ -117,21 +119,34 @@ RELATION_DETAIL_RE = re.compile(
 )
 
 
+CANONICAL_PAGE_RE = re.compile(r"^page_(0|[1-9]\d*)\.md$")
+MAX_PAGE_MARKDOWN_BYTES = 8 * 1024 * 1024
+MAX_SLICE_FILES = 64
+VISION_SOURCE_DETAILS_RE = re.compile(
+    r"<!--\s*VISION_SOURCE\s*:\s*(.*?)(?:\s+sha256=([0-9a-fA-F]{64}))?\s*-->", re.IGNORECASE
+)
+
+
 def page_num(fname: str) -> int:
-    return int(fname.replace("page_", "").replace(".md", ""))
+    match = CANONICAL_PAGE_RE.fullmatch(fname)
+    if not match:
+        raise ValueError(f"non-canonical page filename: {fname}")
+    return int(match.group(1))
 
 
 def _load_manifest(path: str | None, md_dir: str) -> dict:
-    candidates = []
-    if path:
-        candidates.append(Path(path))
-    candidates.append(Path(md_dir).parent / "native_manifest.json")
+    candidates = [Path(path)] if path else [Path(md_dir).parent / "native_manifest.json"]
     for candidate in candidates:
-        if candidate.exists():
-            try:
-                return json.loads(candidate.read_text(encoding="utf-8"))
-            except Exception as exc:
-                print(f"[QA] WARNING: cannot read manifest {candidate}: {exc}", file=sys.stderr)
+        if not candidate.exists():
+            if path:
+                raise ValueError(f"QA manifest is missing: {candidate}")
+            continue
+        if candidate.is_symlink() or not candidate.is_file() or candidate.stat().st_size > 64 * 1024 * 1024:
+            raise ValueError(f"QA manifest is unsafe or exceeds its byte bound: {candidate}")
+        try:
+            return _load_bounded_json(candidate, 64 * 1024 * 1024, "QA manifest")
+        except ValueError as exc:
+            raise ValueError(f"cannot read QA manifest {candidate}: {exc}") from exc
     return {}
 
 
@@ -145,11 +160,131 @@ def _page_visual_candidates(manifest: dict) -> dict[int, list[dict]]:
     return result
 
 
-def run_qa(md_dir, manifest_path=None):
-    if not os.path.isdir(md_dir):
-        sys.exit(0)
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
+
+def _read_bounded_text(path: Path, limit: int) -> str:
+    with path.open("rb") as source:
+        raw = source.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError(f"file exceeds its {limit}-byte bound: {path}")
+    return raw.decode("utf-8")
+
+
+def _load_bounded_json(path: Path, limit: int, label: str) -> dict:
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > limit:
+        raise ValueError(f"{label} is unsafe or exceeds its byte bound")
+    try:
+        value = json.loads(_read_bounded_text(path, limit))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError(f"{label} is invalid: {error}") from error
+    if not isinstance(value, dict):
+        raise ValueError(f"{label} is not an object")
+    return value
+
+
+def _write_report_atomic(path: Path, report: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".part", dir=path.parent)
+    try:
+        os.fchmod(descriptor, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as destination:
+            json.dump(report, destination, ensure_ascii=False, indent=2)
+            destination.flush()
+            os.fsync(destination.fileno())
+        os.replace(temporary_name, path)
+        directory_fd = os.open(path.parent, os.O_DIRECTORY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    finally:
+        Path(temporary_name).unlink(missing_ok=True)
+
+
+def _expected_render_page(manifest: dict, page_id: int) -> dict | None:
+    candidates = manifest.get("rendered_pages", [])
+    render_manifest = manifest.get("render_manifest")
+    if render_manifest:
+        render_path = Path(render_manifest)
+        try:
+            value = _load_bounded_json(render_path, 1 * 1024 * 1024, "render manifest")
+        except ValueError:
+            return None
+        candidates = value.get("rendered_pages", candidates)
+    for item in candidates or []:
+        if int(item.get("page_id", -1)) == page_id:
+            return item
+    return None
+
+
+def _safe_binding_error(content: str, expected: dict | None) -> str | None:
+    """Require the exact render path/hash while the slice files still exist."""
+    if expected is None:
+        return "missing expected render manifest binding"
+    marker = VISION_SOURCE_DETAILS_RE.search(content)
+    if not marker:
+        return "missing exact VISION_SOURCE render binding"
+    expected_path = Path(str(expected.get("png_path", expected.get("png_name", ""))))
+    actual_path = Path(marker.group(1).strip())
+    expected_hash = str(expected.get("png_sha256", "")).lower()
+    if not expected_path.is_absolute() or not actual_path.is_absolute():
+        return "VISION_SOURCE paths must be absolute"
+    if actual_path.resolve(strict=False) != expected_path.resolve(strict=False):
+        return "VISION_SOURCE path does not match the active render"
+    if marker.group(2) is None or marker.group(2).lower() != expected_hash:
+        return "VISION_SOURCE hash does not match the active render"
+    try:
+        if not expected_path.is_file() or _sha256_file(expected_path) != expected_hash:
+            return "active render file is missing or its hash changed"
+    except OSError as error:
+        return f"cannot verify active render: {error}"
+    return None
+
+
+def _issue(code: str, severity: str, detail: str) -> dict:
+    return {"code": code, "severity": severity, "detail": detail[:240]}
+
+
+def run_qa(md_dir, manifest_path=None, soft_policy=None, report_path=None):
+    """Analyze one page at a time and return the authoritative JSON report."""
+    policy = soft_policy or os.environ.get("PDF_SOFT_QA_POLICY", "reject")
+    if policy not in {"reject", "allow-with-warning"}:
+        raise ValueError("PDF_SOFT_QA_POLICY must be reject or allow-with-warning")
     manifest = _load_manifest(manifest_path, md_dir)
+    expected_pages = {int(page) for page in manifest.get("pages", []) if str(page).isdigit()}
+    safe_pdf = bool(manifest.get("pdf_vision_only") or manifest.get("mode") == "safe_pdf_metadata_only")
+    report = {
+        "version": 1,
+        "md_dir": str(Path(md_dir).resolve()),
+        "slice_id": manifest.get("slice_id"),
+        "source_sha256": manifest.get("source_sha256"),
+        "policy_fingerprint": manifest.get("policy_fingerprint"),
+        "soft_policy": policy,
+        "expected_pages": sorted(expected_pages),
+        "present_pages": [],
+        "missing_pages": [],
+        "pages": {},
+    }
+    if not os.path.isdir(md_dir):
+        report["missing_pages"] = sorted(expected_pages)
+        for source_page in report["missing_pages"]:
+            report["pages"][str(source_page - 1)] = {
+                "hard_issues": [_issue("MISSING_PAGE", "hard", "markdown directory is absent")], "soft_issues": []
+            }
+        report["hard_issue_count"] = len(report["missing_pages"])
+        report["soft_issue_count"] = 0
+        report["valid_page_hashes"] = {}
+        report["overall_status"] = "HARD_FAIL"
+        if report_path:
+            _write_report_atomic(Path(report_path), report)
+        return report
+
     pages_requiring_vision = set()
     if manifest and not manifest.get("skip_native_extraction"):
         pages_requiring_vision = {int(p) for p in manifest.get("pages", []) if str(p).isdigit()}
@@ -159,12 +294,26 @@ def run_qa(md_dir, manifest_path=None):
     skip_visual_audit = bool(manifest.get("skip_visual_audit"))
     visual_candidates = {} if skip_visual_audit else _page_visual_candidates(manifest)
 
-    files = sorted(
-        [f for f in os.listdir(md_dir) if f.endswith(".md")],
-        key=page_num,
-    )
-    hard_critical = 0
-    soft_critical = 0
+    files = []
+    with os.scandir(md_dir) as entries:
+        for entry in entries:
+            if not entry.name.endswith(".md"):
+                continue
+            if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                raise ValueError("slice markdown directory contains a symlink or non-regular entry")
+            files.append(entry.name)
+            if len(files) > MAX_SLICE_FILES:
+                raise ValueError(f"slice markdown directory exceeds the {MAX_SLICE_FILES}-file bound")
+    files.sort()
+    canonical_files = []
+    for fname in files:
+        if CANONICAL_PAGE_RE.fullmatch(fname):
+            canonical_files.append(fname)
+        else:
+            report["pages"].setdefault(fname, {"hard_issues": [], "soft_issues": []})["hard_issues"].append(
+                _issue("NON_CANONICAL_FILENAME", "hard", "only page_<zero-based-id>.md is accepted")
+            )
+    canonical_files.sort(key=page_num)
 
     # Issue markers that indicate a soft (often non-actionable) problem. These
     # are the false-positive-prone classes — Gemini rarely fixes them on retry
@@ -180,32 +329,52 @@ def run_qa(md_dir, manifest_path=None):
     def _classify(issue: str) -> str:
         return "soft" if any(m in issue for m in SOFT_MARKERS) else "hard"
 
-    print("\n" + "=" * 50 + "\n  🚀 LANDING.AI - ADE QA SWEEP\n" + "=" * 50)
+    present_pages = {page_num(fname) + 1 for fname in canonical_files}
+    report["present_pages"] = sorted(present_pages)
+    report["missing_pages"] = sorted(expected_pages - present_pages)
+    for source_page in report["missing_pages"]:
+        report["pages"][str(source_page - 1)] = {
+            "hard_issues": [_issue("MISSING_PAGE", "hard", "canonical page file is absent")], "soft_issues": []
+        }
 
-    expected_pages = {int(p) for p in manifest.get("pages", []) if str(p).isdigit()} if manifest else set()
-    present_pages = {page_num(f) + 1 for f in files}
-    missing_pages = sorted(expected_pages - present_pages)
-    if missing_pages:
-        print("📄 MISSING PAGE FILES:")
-        preview = ", ".join(str(p) for p in missing_pages[:30])
-        suffix = " ..." if len(missing_pages) > 30 else ""
-        print(f"   - [CRITICAL] Thiếu {len(missing_pages)} file page_N.md: {preview}{suffix}")
-        hard_critical += 1
-
-    for fname in files:
-        with open(os.path.join(md_dir, fname), "r", encoding="utf-8") as f:
-            content = f.read()
+    for fname in canonical_files:
+        page_path = Path(md_dir) / fname
+        pnum = page_num(fname)
+        page_report = report["pages"].setdefault(str(pnum), {"hard_issues": [], "soft_issues": []})
+        if page_path.stat().st_size > MAX_PAGE_MARKDOWN_BYTES:
+            page_report["hard_issues"].append(
+                _issue("PAGE_SIZE_CAP", "hard", f"page exceeds {MAX_PAGE_MARKDOWN_BYTES} bytes")
+            )
+            continue
+        try:
+            content = _read_bounded_text(page_path, MAX_PAGE_MARKDOWN_BYTES)
+        except (OSError, UnicodeDecodeError, ValueError) as error:
+            page_report["hard_issues"].append(_issue("INVALID_UTF8", "hard", str(error)))
+            continue
+        page_report["sha256"] = _sha256_file(page_path)
         pnum = page_num(fname)
         pnum_1based = pnum + 1
+        safe_binding_error = None
+        if safe_pdf:
+            safe_binding_error = _safe_binding_error(content, _expected_render_page(manifest, pnum))
+            if safe_binding_error:
+                page_report["hard_issues"].append(
+                    _issue("RENDER_BINDING", "hard", safe_binding_error)
+                )
+        if expected_pages and pnum_1based not in expected_pages:
+            page_report["hard_issues"].append(
+                _issue("UNEXPECTED_PAGE", "hard", "page is outside the manifest's exact source-page set")
+            )
         if BLANK_PAGE_RE.search(content):
             continue
 
         # Force-accepted (stuck) pages: report them as soft so the driver does
         # not loop, but still surface the warning text for the quality report.
         if QA_WARNING_RE.search(content):
-            print(f"📄 {fname}:")
-            print("   - [WARN] Trang được driver force-accept (stuck sau retries). Đã skip strict QA.")
-            soft_critical += 1
+            severity = "hard" if safe_pdf else "soft"
+            page_report[f"{severity}_issues"].append(
+                _issue("FORCE_ACCEPT_FORBIDDEN" if safe_pdf else "QA_WARNING", severity, "force-accepted pages are not valid safe artifacts")
+            )
             continue
 
         issues = []
@@ -214,7 +383,13 @@ def run_qa(md_dir, manifest_path=None):
         anchors = ANCHOR_RE.findall(content)
         if not anchors:
             issues.append("[CRITICAL] Thiếu hoàn toàn thẻ neo <a id='X-Y'>")
+        seen_anchor_ids = set()
         for a_id, box in anchors:
+            if a_id in seen_anchor_ids:
+                issues.append(f"[CRITICAL] Chunk '{a_id}' bị lặp trong cùng một trang")
+            seen_anchor_ids.add(a_id)
+            if not a_id.startswith(f"{pnum}-"):
+                issues.append(f"[CRITICAL] Chunk '{a_id}' belongs to a different zero-based page")
             if not box:
                 issues.append(
                     f"[CRITICAL] Chunk '{a_id}' thiếu thuộc tính "
@@ -253,7 +428,7 @@ def run_qa(md_dir, manifest_path=None):
         # Check 4: native vision provenance. This catches text-only helper dumps
         # such as generate_md.py; the active agy model must explicitly mark
         # that it inspected the rendered page image.
-        if pages_requiring_vision and pnum_1based in pages_requiring_vision and not VISION_SOURCE_RE.search(content):
+        if pages_requiring_vision and pnum_1based in pages_requiring_vision and not safe_pdf and not VISION_SOURCE_RE.search(content):
             issues.append(
                 "[CRITICAL] Thiếu marker `<!-- VISION_SOURCE: ... -->`. "
                 "Trang này phải được trích xuất từ ảnh PNG bằng model agy đang chạy, "
@@ -290,41 +465,48 @@ def run_qa(md_dir, manifest_path=None):
                     "(nút, đường nối, hàng/cột, vị trí...)."
                 )
 
-        if issues:
-            print(f"📄 {fname}:")
-            for issue in issues:
-                print(f"   - {issue}")
-                if "CRITICAL" in issue:
-                    if _classify(issue) == "hard":
-                        hard_critical += 1
-                    else:
-                        soft_critical += 1
+        for issue in issues:
+            severity = _classify(issue)
+            code = re.sub(r"[^A-Z0-9]+", "_", issue.upper()).strip("_")[:80]
+            page_report[f"{severity}_issues"].append(_issue(code, severity, issue))
 
-    print("-" * 50)
-    total = hard_critical + soft_critical
-    if total == 0:
-        print("  ✅ 100% PASS. Cấu trúc bảng và Tọa độ đạt chuẩn Enterprise!")
-        sys.exit(0)
-    if hard_critical > 0:
-        print(
-            f"  🔴 TỔNG KẾT: {hard_critical} lỗi cấu trúc (HARD) + "
-            f"{soft_critical} lỗi figure/keyword (SOFT). "
-            f"Cần repair các trang HARD."
-        )
-        sys.exit(1)
-    print(
-        f"  🟡 TỔNG KẾT: chỉ còn {soft_critical} lỗi figure/keyword (SOFT). "
-        f"Không có vi phạm cấu trúc — caller có thể chấp nhận và merge."
-    )
-    sys.exit(2)
+    hard_count = sum(len(page.get("hard_issues", [])) for page in report["pages"].values())
+    soft_count = sum(len(page.get("soft_issues", [])) for page in report["pages"].values())
+    report["hard_issue_count"] = hard_count
+    report["soft_issue_count"] = soft_count
+    report["valid_page_hashes"] = {
+        page_id: page["sha256"] for page_id, page in report["pages"].items()
+        if not page.get("hard_issues") and (policy == "allow-with-warning" or not page.get("soft_issues")) and page.get("sha256")
+    }
+    if hard_count:
+        report["overall_status"] = "HARD_FAIL"
+    elif soft_count and policy == "reject":
+        report["overall_status"] = "SOFT_REJECT"
+    elif soft_count:
+        report["overall_status"] = "PASS_WITH_WARNINGS"
+    else:
+        report["overall_status"] = "PASS"
+    if report_path:
+        _write_report_atomic(Path(report_path), report)
+    return report
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--md-dir", default=None)
     parser.add_argument("--manifest", default=None)
+    parser.add_argument("--report", default=None)
+    parser.add_argument("--soft-policy", choices=("reject", "allow-with-warning"), default=None)
     args = parser.parse_args()
     md_dir = args.md_dir or os.path.join(
         os.getcwd(), ".agents", "temp", "temp_md"
     )
-    run_qa(md_dir, manifest_path=args.manifest)
+    report_path = args.report or str(Path(md_dir) / "qa_report.json")
+    try:
+        report = run_qa(md_dir, args.manifest, args.soft_policy, report_path)
+    except (OSError, ValueError, json.JSONDecodeError) as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        raise SystemExit(1)
+    print(json.dumps({"status": report["overall_status"], "report": report_path,
+                      "hard": report["hard_issue_count"], "soft": report["soft_issue_count"]}))
+    raise SystemExit(0 if report["overall_status"] in {"PASS", "PASS_WITH_WARNINGS"} else (1 if report["hard_issue_count"] else 2))

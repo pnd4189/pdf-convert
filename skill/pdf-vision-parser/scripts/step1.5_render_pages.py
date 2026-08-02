@@ -1,123 +1,309 @@
 #!/usr/bin/env python3
-"""
-step1.5_render_pages.py — Render document pages to PNG for Gemini vision.
+"""Render a bounded, 1-based inclusive PDF page range to atomic PNG files.
 
-PDF/PPTX: render each page to 300 DPI PNG.
-EPUB/DOCX text-only: skip rendering (no figures detected) → outputs empty dir signal.
-
-Usage:
-    python step1.5_render_pages.py <cache_json> <output_png_dir>
-
-Outputs:
-    {output_png_dir}/{page_no:04d}.png  for each rendered page
-    {output_png_dir}/.skip              if rendering skipped (text-only EPUB/DOCX)
+The positional ``<cache_json> <output_png_dir> [source]`` interface is kept
+for legacy non-PDF callers. Safe PDF callers must use the explicit range
+arguments; this module never invokes Docling or a model.
 """
 
+import argparse
+import hashlib
 import json
+import math
+import os
+import shutil
 import sys
 from pathlib import Path
 
-
-def _render_pdf(input_path: str, out_dir: Path, dpi: int = 300) -> int:
-    # Render one page at a time with PyMuPDF. The old pdf2image.convert_from_path()
-    # materialized every page as an in-memory PIL image at once, so a large book
-    # (a 449-page PDF ≈ 11GB of pixels) exhausted RAM and got OOM-killed. Streaming
-    # one pixmap per page caps memory at ~one page regardless of length — the same
-    # approach step1_split.py already uses for the scanned fast-path.
-    import fitz  # PyMuPDF
-
-    mat = fitz.Matrix(dpi / 72, dpi / 72)
-    doc = fitz.open(input_path)
-    page_count = doc.page_count
-    print(f"[step1.5] rendering {page_count}-page PDF at {dpi} DPI → {out_dir}", file=sys.stderr)
-    for i in range(page_count):
-        page = doc.load_page(i)
-        page.get_pixmap(matrix=mat).save(str(out_dir / f"{i+1:04d}.png"))
-    doc.close()
-    return page_count
+DEFAULT_PIXEL_BUDGET = 20_000_000
+DEFAULT_SLICE_PIXEL_BUDGET = 40_000_000
+DEFAULT_ENCODED_BUDGET = 32 * 1024 * 1024
+LARGE_FILE_BYTES = 200_000_000
+MAX_METADATA_PAGES = 1_024
 
 
-def _render_pptx(input_path: str, out_dir: Path) -> int:
-    from pptx import Presentation
-    from pptx.util import Inches
-    from PIL import Image
-    import io
-
-    print(f"[step1.5] rendering PPTX → {out_dir}", file=sys.stderr)
-    prs = Presentation(input_path)
-    count = 0
-    for i, slide in enumerate(prs.slides):
-        # Export slide as image via thumbnail (requires python-pptx >= 0.6.23 for some features)
-        # Fallback: use slide XML to determine if images present
-        has_picture = any(
-            hasattr(shape, "image") for shape in slide.shapes if hasattr(shape, "image")
-        )
-        # Save placeholder PNG (white slide) — Gemini will use it for layout
-        width_px = int(prs.slide_width / 914400 * 96)   # EMU → inches → 96 DPI pixels
-        height_px = int(prs.slide_height / 914400 * 96)
-        img = Image.new("RGB", (max(width_px, 800), max(height_px, 600)), color=(255, 255, 255))
-        img.save(out_dir / f"{i+1:04d}.png", "PNG")
-        count += 1
-    return count
+class RenderError(RuntimeError):
+    """A requested range cannot be rendered within the declared bounds."""
 
 
-def _has_figures(cache_data: dict) -> bool:
-    """Check if any page has non-text elements suggesting visual rendering is needed."""
-    for page in cache_data.get("pages", []):
-        for elem in page.get("elements", []):
-            if "Figure" in elem.get("type", "") or "Image" in elem.get("type", ""):
-                return True
-        if page.get("tables"):
-            return True
-    return False
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
-def main() -> None:
-    if len(sys.argv) < 3:
-        print("Usage: step1.5_render_pages.py <cache_json> <output_png_dir>", file=sys.stderr)
-        sys.exit(1)
+def inspect_pdf(source: str | Path) -> dict:
+    """Read PDF metadata only; no pixmaps or text extraction are performed."""
+    import fitz
 
-    cache_json_path = sys.argv[1]
-    out_dir = Path(sys.argv[2])
-    out_dir.mkdir(parents=True, exist_ok=True)
+    source_path = Path(source).resolve()
+    stat = source_path.stat()
+    document = fitz.open(source_path)
+    try:
+        pages = []
+        for index, page in enumerate(document):
+            if index >= MAX_METADATA_PAGES:
+                raise RenderError(
+                    f"PDF metadata exceeds the {MAX_METADATA_PAGES}-page safety bound"
+                )
+            pages.append({
+                "source_page": index + 1,
+                "page_id": index,
+                "width_points": float(page.rect.width),
+                "height_points": float(page.rect.height),
+            })
+    finally:
+        document.close()
+    return {
+        "source_path": str(source_path),
+        "source_basename": source_path.name,
+        "source_sha256": _sha256(source_path),
+        "source_bytes": stat.st_size,
+        "page_count": len(pages),
+        "pages": pages,
+    }
 
-    with open(cache_json_path, "r", encoding="utf-8") as f:
-        cache_data = json.load(f)
 
-    fmt = cache_data.get("format", "").lower()
-    # Infer source path from cache metadata (not stored directly — use hash as signal only)
-    # Caller must pass the original input file path; we store it in the env or use a sidecar.
-    # For EPUB/DOCX text-only: skip rendering if no figures detected.
-    if fmt in ("epub", "docx", "html") and not _has_figures(cache_data):
-        skip_marker = out_dir / ".skip"
-        skip_marker.touch()
-        print(f"[step1.5] {fmt} text-only: skipping PNG render", file=sys.stderr)
-        print("SKIPPED")
-        return
+def _pixels(page: dict, dpi: int) -> int:
+    return math.ceil(page["width_points"] * dpi / 72) * math.ceil(page["height_points"] * dpi / 72)
 
-    # For PDF/PPTX we need the original file — stored in sidecar or passed via argv
-    input_path = sys.argv[3] if len(sys.argv) > 3 else None
-    if not input_path:
-        print("ERROR: original input path required for PDF/PPTX rendering", file=sys.stderr)
-        sys.exit(1)
 
-    if fmt == "pdf":
-        n = _render_pdf(input_path, out_dir)
-    elif fmt in ("pptx", "ppt"):
-        n = _render_pptx(input_path, out_dir)
+def _load_bounded_json(path: Path, limit: int, label: str) -> dict:
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > limit:
+        raise RenderError(f"{label} is unsafe or exceeds its byte bound")
+    try:
+        with path.open("rb") as source:
+            raw = source.read(limit + 1)
+        if len(raw) > limit:
+            raise RenderError(f"{label} exceeds its byte bound")
+        value = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise RenderError(f"{label} is invalid: {error}") from error
+    if not isinstance(value, dict):
+        raise RenderError(f"{label} is not an object")
+    return value
+
+
+def choose_render_profile(metadata: dict, pixel_budget: int = DEFAULT_PIXEL_BUDGET,
+                          slice_pixel_budget: int = DEFAULT_SLICE_PIXEL_BUDGET) -> dict:
+    """Return the fixed profile, shrinking only when a page is unsafe.
+
+    Large inputs begin at 200 DPI. Their only approved quality degradation is
+    200 to 150 DPI; if a single page is still unsafe the caller must stop.
+    """
+    source_bytes = int(metadata["source_bytes"])
+    largest_at_300 = max((_pixels(page, 300) for page in metadata["pages"]), default=0)
+    if source_bytes > LARGE_FILE_BYTES or largest_at_300 > pixel_budget:
+        dpi, slice_size, reason = 200, 1, "large_file_or_extreme_page"
+    elif source_bytes > 50_000_000 or metadata["page_count"] > 200:
+        dpi, slice_size, reason = 250, 2, "large_or_long_document"
     else:
-        # Best-effort PDF render for unknown formats
-        try:
-            n = _render_pdf(input_path, out_dir)
-        except Exception as e:
-            print(f"[step1.5] render failed ({e}), skipping", file=sys.stderr)
-            (out_dir / ".skip").touch()
-            print("SKIPPED")
-            return
+        dpi, slice_size, reason = 300, 4, "normal_document"
 
-    print(f"[step1.5] rendered {n} pages → {out_dir}", file=sys.stderr)
-    print(str(out_dir))
+    largest_pixels = max((_pixels(page, dpi) for page in metadata["pages"]), default=0)
+    quality_warning = None
+    if largest_pixels > pixel_budget and dpi == 200:
+        dpi = 150
+        largest_pixels = max((_pixels(page, dpi) for page in metadata["pages"]), default=0)
+        quality_warning = "reduced_to_150_dpi_for_pixel_budget"
+        reason = "large_page_200_to_150_dpi"
+    if largest_pixels > pixel_budget:
+        raise RenderError(
+            f"one page needs {largest_pixels} pixels at {dpi} DPI; budget is {pixel_budget}"
+        )
+    slice_size = max(1, min(slice_size, slice_pixel_budget // max(largest_pixels, 1)))
+    return {
+        "dpi": dpi,
+        "slice_size": slice_size,
+        "largest_page_pixels": largest_pixels,
+        "pixel_budget": pixel_budget,
+        "slice_pixel_budget": slice_pixel_budget,
+        "reason": reason,
+        "quality_warning": quality_warning,
+    }
+
+
+def _check_disk(out_dir: Path, required_bytes: int, reserve_bytes: int) -> None:
+    available = shutil.disk_usage(out_dir).free
+    if available - required_bytes < reserve_bytes:
+        raise RenderError(
+            f"insufficient disk headroom: available={available}, required={required_bytes}, reserve={reserve_bytes}"
+        )
+
+
+def render_page_range(
+    source: str | Path,
+    output_dir: str | Path,
+    start_page: int,
+    end_page: int,
+    dpi: int,
+    pixel_budget: int = DEFAULT_PIXEL_BUDGET,
+    slice_pixel_budget: int = DEFAULT_SLICE_PIXEL_BUDGET,
+    encoded_budget: int = DEFAULT_ENCODED_BUDGET,
+    disk_reserve_bytes: int = 0,
+) -> list[dict]:
+    """Render exactly the requested 1-based range, one pixmap at a time."""
+    import fitz
+
+    if start_page < 1 or end_page < start_page:
+        raise RenderError("page range must be 1-based, inclusive, and non-empty")
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    document = fitz.open(source)
+    rendered: list[dict] = []
+    encoded_total = 0
+    pixel_total = 0
+    try:
+        if end_page > document.page_count:
+            raise RenderError(f"end page {end_page} exceeds PDF page count {document.page_count}")
+        matrix = fitz.Matrix(dpi / 72, dpi / 72)
+        for source_page in range(start_page, end_page + 1):
+            final_path = out_dir / f"{source_page:04d}.png"
+            partial_path = final_path.with_name(f".{final_path.stem}.part.png")
+            partial_path.unlink(missing_ok=True)
+            page = document.load_page(source_page - 1)
+            pixel_count = _pixels(
+                {"width_points": float(page.rect.width), "height_points": float(page.rect.height)}, dpi
+            )
+            if pixel_count > pixel_budget:
+                raise RenderError(
+                    f"page {source_page} needs {pixel_count} pixels; budget is {pixel_budget}"
+                )
+            if pixel_total + pixel_count > slice_pixel_budget:
+                raise RenderError(
+                    f"range pixels would exceed {slice_pixel_budget}: {pixel_total + pixel_count}"
+                )
+            # A decoded RGBA frame is a conservative pre-write disk reservation.
+            _check_disk(out_dir, pixel_count * 4, disk_reserve_bytes)
+            pixmap = page.get_pixmap(matrix=matrix, alpha=False)
+            try:
+                pixmap.save(str(partial_path))
+            finally:
+                del pixmap
+            file_size = partial_path.stat().st_size
+            if encoded_total + file_size > encoded_budget:
+                partial_path.unlink(missing_ok=True)
+                raise RenderError(
+                    f"rendered PNG bytes would exceed {encoded_budget} for range {start_page}-{end_page}"
+                )
+            _check_disk(out_dir, file_size, disk_reserve_bytes)
+            os.replace(partial_path, final_path)
+            encoded_total += file_size
+            pixel_total += pixel_count
+            rendered.append(
+                {
+                    "source_page": source_page,
+                    "page_id": source_page - 1,
+                    "png_name": final_path.name,
+                    "png_path": str(final_path.resolve()),
+                    "png_sha256": _sha256(final_path),
+                    "png_bytes": file_size,
+                    "pixels": pixel_count,
+                    "dpi": dpi,
+                }
+            )
+    except Exception:
+        for item in rendered:
+            Path(item["png_path"]).unlink(missing_ok=True)
+        raise
+    finally:
+        document.close()
+    return rendered
+
+
+def _write_render_manifest(output_dir: Path, metadata: dict, rendered: list[dict], profile: dict) -> Path:
+    path = output_dir / "render_manifest.json"
+    temporary = output_dir / ".render_manifest.json.part"
+    payload = {
+        "version": 1,
+        "source_sha256": metadata["source_sha256"],
+        "source_basename": metadata["source_basename"],
+        "page_count": metadata["page_count"],
+        "profile": profile,
+        "rendered_pages": rendered,
+    }
+    with temporary.open("w", encoding="utf-8") as destination:
+        json.dump(payload, destination, ensure_ascii=False, indent=2)
+        destination.flush()
+        os.fsync(destination.fileno())
+    os.replace(temporary, path)
+    return path
+
+
+def _legacy_main(args: argparse.Namespace) -> int:
+    cache_data = _load_bounded_json(Path(args.cache_json), 64 * 1024 * 1024, "legacy cache")
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    fmt = cache_data.get("format", "").lower()
+    if fmt in {"epub", "docx", "html"}:
+        (output_dir / ".skip").touch()
+        print("SKIPPED")
+        return 0
+    if not args.source:
+        raise RenderError("original input path required for PDF/PPTX rendering")
+    if fmt != "pdf":
+        raise RenderError("legacy renderer only supports bounded PDF output")
+    metadata = inspect_pdf(args.source)
+    profile = choose_render_profile(metadata, args.pixel_budget)
+    rendered = render_page_range(
+        args.source, output_dir, 1, metadata["page_count"], profile["dpi"], args.pixel_budget,
+        args.slice_pixel_budget * max(1, metadata["page_count"]),
+        args.encoded_budget * max(1, metadata["page_count"]), args.disk_reserve_bytes,
+    )
+    _write_render_manifest(output_dir, metadata, rendered, profile)
+    print(str(output_dir))
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Render an atomic bounded PDF page range")
+    parser.add_argument("cache_json", nargs="?")
+    parser.add_argument("output_dir_positional", nargs="?")
+    parser.add_argument("source_positional", nargs="?")
+    parser.add_argument("--source")
+    parser.add_argument("--metadata-manifest")
+    parser.add_argument("--output-dir")
+    parser.add_argument("--start-page", type=int)
+    parser.add_argument("--end-page", type=int)
+    parser.add_argument("--dpi", type=int)
+    parser.add_argument("--pixel-budget", type=int, default=DEFAULT_PIXEL_BUDGET)
+    parser.add_argument("--slice-pixel-budget", type=int, default=DEFAULT_SLICE_PIXEL_BUDGET)
+    parser.add_argument("--encoded-budget", type=int, default=DEFAULT_ENCODED_BUDGET)
+    parser.add_argument("--disk-reserve-bytes", type=int, default=0)
+    args = parser.parse_args()
+
+    if args.source:
+        if not all((args.output_dir, args.start_page, args.end_page, args.dpi)):
+            parser.error("--source requires --output-dir, --start-page, --end-page, and --dpi")
+        if args.metadata_manifest:
+            metadata = _load_bounded_json(Path(args.metadata_manifest), 64 * 1024 * 1024,
+                                          "metadata manifest")
+            if (not metadata.get("pdf_vision_only") or int(metadata.get("page_count", 0)) < args.end_page
+                    or not metadata.get("source_sha256")):
+                raise RenderError("metadata manifest does not match the requested PDF range")
+        else:
+            metadata = inspect_pdf(args.source)
+        rendered = render_page_range(
+            args.source, args.output_dir, args.start_page, args.end_page, args.dpi,
+            args.pixel_budget, args.slice_pixel_budget, args.encoded_budget, args.disk_reserve_bytes,
+        )
+        profile = {"dpi": args.dpi, "slice_size": len(rendered), "pixel_budget": args.pixel_budget,
+                   "reason": "explicit_range", "quality_warning": None}
+        print(_write_render_manifest(Path(args.output_dir), metadata, rendered, profile))
+        return 0
+
+    if not args.cache_json or not args.output_dir_positional:
+        parser.error("use --source ... for bounded PDF rendering or legacy <cache_json> <output_png_dir> [source]")
+    args.output_dir = args.output_dir_positional
+    args.source = args.source_positional
+    return _legacy_main(args)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        raise SystemExit(main())
+    except (RenderError, OSError, ValueError) as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        raise SystemExit(1)

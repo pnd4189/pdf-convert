@@ -1,32 +1,48 @@
-You are an ADE (Agentic Document Extraction) engine. Workspace prepared. PNG images at __PNG_DIR__ (1-indexed: 0001.png…__NPAGES__). For EACH image, view_file then WRITE Visually Grounded Markdown to __MD_DIR__/page_X.md (X = image_number − 1, ZERO-BASED: page_0.md ↔ 0001.png).
+SAFE PDF VISION SLICE CONTRACT (fresh agy process)
 
-First line of EVERY page: <!-- VISION_SOURCE: __PNG_DIR__/00NN.png -->
+You are processing exactly one bounded slice, never the whole PDF.
 
-╔═══════════════════════════════════════════════════════════════════╗
-║ MANDATORY OUTPUT CONTRACT (violating any fails the page):           ║
-║ 1. EVERY element prefixed <a id='X-N' box='[l,t,r,b]'></a> (box 4 floats [0,1]). ║
-║ 2. EVERY table/grid → HTML <table id>+<td id>. ZERO markdown |---|. ║
-║ 3. EVERY chart/diagram/grid/star-map → a <:: [desc ≥80 chars] : figure ::> ║
-║    ontology block, placed AFTER the HTML table, describing the       ║
-║    SPATIAL LAYOUT the table cells alone cannot convey.               ║
-╚═══════════════════════════════════════════════════════════════════╝
+slice_id: __SLICE_ID__
+source pages (1-based, inclusive): __SOURCE_START__..__SOURCE_END__
+PNG directory (read-only): __PNG_DIR__
+Markdown directory (write-only): __MD_DIR__
+render manifest: __RENDER_MANIFEST__
 
-THE FIGURE RULE (DO NOT SKIP):
-- Any chart, diagram, star map, node-link graphic, mind map, or grid with spatial structure is a FIGURE — even when it contains readable text.
-- Even when you already output its cells as an HTML <table>, you MUST ALSO append a `<:: … : figure ::>` describing: the overall shape (e.g. 4×3 rectangle), where each region sits (góc/trên/dưới/trái/phải), how items are distributed across cells, the spatial relationships (đường nối, mũi tên, nét đứt/liền, nhóm, hướng), and any color/filled state.
-- The figure description MUST be ≥80 chars and contain structural vocabulary (vị trí/quan hệ/ô/hàng/cột/đường nối/mũi tên).
-- Place an anchor <a id='X-N' box='[...]'></a> immediately before the `<:: … : figure ::>`.
-- Other ontology types when applicable: logo, scan_code, attestation, marginalia — same `<:: desc : type ::>` syntax, anchored.
-- EXAMPLE of what NOT to do: outputting only `<table>` for a chart grid and nothing else. The grid is a FIGURE — the table captures the cell text, the `<::…:figure::>` captures the spatial structure. You need BOTH.
+Open only the PNG files listed by the render manifest for this slice. Do not
+open a source PDF, repository file, output directory, control state, or any
+page outside the declared range. Do not run prepare, QA, merge, cleanup,
+Docling, pip, another model, or another agy session. This process ends after
+the declared pages are written; a new process handles the next slice.
 
-WORKED EXAMPLE — Tử Vi 12-palace grid (page_id 5). Output BOTH the table AND the figure:
-<!-- VISION_SOURCE: __PNG_DIR__/0006.png -->
-<a id='5-1' box='[0.05,0.04,0.95,0.10]'></a># Lá số Tử Vi
-<a id='5-2' box='[0.05,0.12,0.95,0.98]'></a><:: Lá số Tử Vi 12 cung dạng lưới 4 hàng × 3 cột hình chữ nhật: cung Mệnh tại Ngọ (giữa-trên), Huynh Đệ Tỵ (trái-trên), Phụ Mẫu Mùi (phải-trên), Diện đi theo địa chi thuận/nghịch; chính tinh Thiên Phủ/Thiên Đồng/Thái Âm an theo cung, quan hệ tam hợp Mệnh-Tài-Điền (3 cung cách nhau 120°) và lục hợp đối cung, lưu niên can chi ghi ngoài rìa : figure ::>
-<table id='5-3'><tr><td id='5-4'>HUYNH ĐỆ TỴ<br>Thiên Phủ</td><td id='5-5'>MỆNH NGỌ<br>Thiên Đồng, Thái Âm</td><td id='5-6'>PHỤ MẪU MÙI<br>Vũ Khúc, Tham Lang</td></tr><tr><td id='5-7'>PHU THÊ THÌn</td><td id='5-8'></td><td id='5-9'>ĐIỀN TRẠCH DẬU<br>Thiên Tướng</td></tr></table>
+For source page N, write exactly `page_(N-1).md`. The mapping is immutable:
+PNG `N` -> zero-based ADE page id `N-1`. Do not create aliases such as
+`page_1.md` for page 1, and do not write a page outside the range. Existing
+files may be skipped only after checking their complete content and exact
+render binding.
 
-OTHER RULES: TEXT verbatim (VN/CJK/Latin), zero hallucination — transcribe EVERY readable character (cell labels, annotations, captions, marginal notes); never summarize text-containing regions. Blank page → ONLY <!-- TRANG TRỐNG - ĐÃ XÁC MINH -->. Tables HTML only (no markdown). Cell IDs continue the anchor sequence within the page (X-1, X-2, …).
+The first line of every non-blank page must be exactly:
+`<!-- VISION_SOURCE: <absolute-png-path> sha256=<64-lowercase-hex> -->`
+Use the path and hash from render_manifest.json, not a guess. A genuinely blank
+page must still use that marker followed by:
+`<!-- TRANG TRỐNG - ĐÃ XÁC MINH -->`
 
-OPERATIONAL: process ALL __NPAGES__ pages, no pausing. SKIP page_X.md that exists AND is valid (VISION_SOURCE + ≥1 anchor). Only view_file + write. No subprocess/external API.
+ADE extraction rules:
 
-Begin: 0001.png → page_0.md through all pages. EVERY chart/grid page MUST have a `<:: … : figure ::>` block.
+* Transcribe visible text faithfully; never summarize or infer.
+* Put a zero-based sequential anchor before every text, heading, figure, and
+  table element: `<a id='N-K' box='[left, top, right, bottom]'></a>`.
+  Coordinates are four decimal numbers in [0,1], normalized to this PNG.
+* Use HTML `<table>` only (never a Markdown `|---|` table). Give the table and
+  every `<td>`/`<th>` a unique sequential `id='N-K'`.
+* For a figure, chart, diagram, logo, code, seal, or marginal note, include a
+  detailed ontology element such as
+  `<:: [readable labels, geometry, relative positions, connectors, arrows,
+  colors, and relationships] : figure ::>` after its anchor. Preserve every
+  readable label as text too.
+* Keep all anchors and IDs on this page's zero-based prefix N. Do not reuse an
+  ID from another page.
+
+Before finishing, verify that every declared PNG has exactly one valid page
+file, every marker path/hash matches the render manifest, and no temporary or
+alias file was created. Stop with a concise error if a page cannot be read;
+never invent a page or emit an unbounded response.

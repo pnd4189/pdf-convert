@@ -3,10 +3,12 @@
 # so the repo stays the single source of truth (edit repo → runtime sees it).
 #
 # agy reads .agent/skills + .agent/workflows directly. We symlink the skill's
-# SKILL.md, Python pipeline, and the /pdf-convert workflow into the runtime:
+# SKILL.md and Python pipeline into the runtime. The /pdf-convert workflow is
+# deliberately unlinked because the installed agy has no verifiable
+# pre-dispatch registration API. Markdown is not a resource boundary.
 #   <ANTIGRAVITY>/skills/pdf-vision-parser/scripts   → repo/skill/pdf-vision-parser/scripts/
 #   <ANTIGRAVITY>/skills/pdf-vision-parser/SKILL.md   → repo/skill/pdf-vision-parser/SKILL.md
-#   <ANTIGRAVITY>/workflows/pdf-convert.md            → repo/skill/pdf-vision-parser/pdf-convert.workflow.md
+#   <ANTIGRAVITY>/workflows/pdf-convert.md            → unexposed
 #
 # (Google retired the Gemini CLI; its ~/.gemini wiring has been removed.)
 set -euo pipefail
@@ -44,6 +46,23 @@ link_replace() {
     echo "  link $link → $target"
 }
 
+repo_owned_workflow_link() {
+    [[ -L "$ANTIGRAVITY_WORKFLOW" ]] || return 1
+    [[ "$(readlink -f "$ANTIGRAVITY_WORKFLOW" 2>/dev/null || true)" == \
+       "$(readlink -f "$REPO_ROOT/skill/pdf-vision-parser/pdf-convert.workflow.md")" ]]
+}
+
+unexpose_workflow() {
+    if repo_owned_workflow_link; then
+        rm "$ANTIGRAVITY_WORKFLOW"
+        echo "  unlink $ANTIGRAVITY_WORKFLOW (no verified agy hook)"
+    elif [[ -e "$ANTIGRAVITY_WORKFLOW" || -L "$ANTIGRAVITY_WORKFLOW" ]]; then
+        echo "  keep foreign workflow untouched: $ANTIGRAVITY_WORKFLOW"
+    else
+        echo "  slash workflow not exposed: $ANTIGRAVITY_WORKFLOW"
+    fi
+}
+
 echo "[install] repo:                $REPO_ROOT"
 echo "[install] antigravity scripts: $ANTIGRAVITY_SCRIPTS"
 
@@ -51,9 +70,9 @@ link_replace "$REPO_ROOT/skill/pdf-vision-parser/scripts" "$ANTIGRAVITY_SCRIPTS"
 # Keep SKILL.md single-sourced too — a divergent copy is what let the dead
 # subprocess path resurface before.
 link_replace "$REPO_ROOT/skill/pdf-vision-parser/SKILL.md" "$(dirname "$ANTIGRAVITY_SCRIPTS")/SKILL.md"
-# The /pdf-convert workflow body agy executes — keep it single-sourced too. A
-# stale divergent copy here once told the model to pause for "Tiếp tục" and used
-# the wrong PNG indexing, derailing unattended runs.
-link_replace "$REPO_ROOT/skill/pdf-vision-parser/pdf-convert.workflow.md" "$ANTIGRAVITY_WORKFLOW"
+# The current agy CLI exposes no registration state that this installer can
+# verify end-to-end. An executable returning zero is not proof of enforcement.
+unexpose_workflow
+echo "[install] /pdf-convert remains unexposed — use: bash $REPO_ROOT/run-folder.sh --file <pdf>"
 
-echo "[install] done — verify with: agy then /pdf-convert <file>"
+echo "[install] done — safe folder command: bash $REPO_ROOT/run-folder.sh --folder <folder>"

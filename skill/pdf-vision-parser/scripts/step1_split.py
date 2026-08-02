@@ -1,79 +1,104 @@
 #!/usr/bin/env python3
-"""
-step1_split.py — Split a PDF (or single image) into per-page PNG images at 300 DPI.
+"""Legacy image normalizer and bounded PDF renderer.
 
-Usage:
-    python3 step1_split.py <path_to_pdf_or_image> [output_dir]
-
-For image inputs (PNG/JPG/JPEG/GIF/WEBP/BMP/TIFF), writes one normalized PNG
-as `0001.png` so the rest of the vision pipeline can treat it as a 1-page doc.
+Safe batch execution must supply a 1-based inclusive range. The old direct
+all-PDF mode remains available only outside ``PDF_CONVERT_SAFE_BATCH`` so
+existing offline tools keep working without becoming a supervisor bypass.
 """
 
+import argparse
 import os
 import shutil
 import sys
+from pathlib import Path
 
-try:
-    import fitz
-except ImportError:
-    os.system(f"{sys.executable} -m pip install PyMuPDF -q")
-    import fitz
-
-DPI = 300
-ZOOM = DPI / 72
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff"}
 
 
-def _convert_image(src: str, out_dir: str) -> None:
-    """Normalize a single image file to {out_dir}/0001.png."""
-    dst = os.path.join(out_dir, "0001.png")
-    ext = os.path.splitext(src)[1].lower()
-    if ext == ".png":
-        shutil.copyfile(src, dst)
-        print(f"[step1_split] copied image → {dst}", file=sys.stderr)
+def _fitz():
+    try:
+        import fitz
+    except ImportError as error:
+        raise RuntimeError("PyMuPDF is required; install the pinned project dependency before running") from error
+    return fitz
+
+
+def _convert_image(src: Path, out_dir: Path) -> None:
+    destination = out_dir / "0001.png"
+    if src.suffix.lower() == ".png":
+        shutil.copyfile(src, destination)
         return
     try:
         from PIL import Image
-        with Image.open(src) as im:
-            if im.mode not in ("RGB", "RGBA", "L"):
-                im = im.convert("RGB")
-            im.save(dst, format="PNG")
-        print(f"[step1_split] converted {ext} → {dst} via PIL", file=sys.stderr)
+        with Image.open(src) as image:
+            if image.mode not in ("RGB", "RGBA", "L"):
+                image = image.convert("RGB")
+            image.save(destination, format="PNG")
         return
     except ImportError:
         pass
-    # Fallback: PyMuPDF can open many raster formats
-    doc = fitz.open(src)
-    page = doc.load_page(0)
-    page.get_pixmap(matrix=fitz.Matrix(1, 1)).save(dst)
-    doc.close()
-    print(f"[step1_split] converted {ext} → {dst} via fitz", file=sys.stderr)
+    fitz = _fitz()
+    document = fitz.open(src)
+    try:
+        document.load_page(0).get_pixmap(matrix=fitz.Matrix(1, 1)).save(str(destination))
+    finally:
+        document.close()
 
 
-def main():
-    if len(sys.argv) < 2:
-        print("Usage: step1_split.py <pdf_or_image> [output_dir]", file=sys.stderr)
-        sys.exit(1)
-    src_path = sys.argv[1]
-    out_dir = sys.argv[2] if len(sys.argv) >= 3 else os.path.join(os.getcwd(), ".agents", "temp", "temp_pages")
-    os.makedirs(out_dir, exist_ok=True)
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Split a PDF range or normalize one image")
+    parser.add_argument("source")
+    parser.add_argument("output_dir", nargs="?", default=str(Path.cwd() / ".agents" / "temp" / "temp_pages"))
+    parser.add_argument("--start-page", type=int)
+    parser.add_argument("--end-page", type=int)
+    parser.add_argument("--dpi", type=int, default=300)
+    parser.add_argument("--pixel-budget", type=int, default=64_000_000)
+    parser.add_argument("--encoded-budget", type=int, default=32 * 1024 * 1024)
+    parser.add_argument("--disk-reserve-bytes", type=int, default=0)
+    args = parser.parse_args()
 
-    ext = os.path.splitext(src_path)[1].lower()
-    if ext in IMAGE_EXTS:
-        _convert_image(src_path, out_dir)
-        return
+    source = Path(args.source)
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if source.suffix.lower() in IMAGE_EXTS:
+        _convert_image(source, out_dir)
+        print(f"[step1_split] normalized image -> {out_dir / '0001.png'}", file=sys.stderr)
+        return 0
 
-    doc = fitz.open(src_path)
-    mat = fitz.Matrix(ZOOM, ZOOM)
-    page_count = len(doc)
-    for i, page in enumerate(doc, start=0):
-        page_no = i + 1
-        page.get_pixmap(matrix=mat).save(os.path.join(out_dir, f"{page_no:04d}.png"))
-        if i % 10 == 0 or i == page_count - 1:
-            print(f"  Rendered {page_no}/{page_count} pages...")
-    doc.close()
-    print(f"[step1_split] rendered {page_count} pages → {out_dir}", file=sys.stderr)
+    if bool(args.start_page) != bool(args.end_page):
+        parser.error("--start-page and --end-page must be provided together")
+    if args.start_page is None:
+        if os.environ.get("PDF_CONVERT_SAFE_BATCH") == "1":
+            parser.error("safe PDF mode requires --start-page and --end-page; whole-document rendering is forbidden")
+        fitz = _fitz()
+        document = fitz.open(source)
+        try:
+            args.start_page, args.end_page = 1, document.page_count
+        finally:
+            document.close()
+
+    # Reuse the canonical renderer without changing sys.path for callers.
+    import importlib.util
+    renderer_path = Path(__file__).with_name("step1.5_render_pages.py")
+    spec = importlib.util.spec_from_file_location("pdf_bounded_renderer", renderer_path)
+    if not spec or not spec.loader:
+        raise RuntimeError("cannot load bounded PDF renderer")
+    renderer = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = renderer
+    spec.loader.exec_module(renderer)
+    renderer.render_page_range(
+        source, out_dir, args.start_page, args.end_page, args.dpi,
+        pixel_budget=args.pixel_budget,
+        encoded_budget=args.encoded_budget,
+        disk_reserve_bytes=args.disk_reserve_bytes,
+    )
+    print(f"[step1_split] rendered pages {args.start_page}-{args.end_page} -> {out_dir}", file=sys.stderr)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        raise SystemExit(main())
+    except (OSError, RuntimeError, ValueError) as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        raise SystemExit(1)
