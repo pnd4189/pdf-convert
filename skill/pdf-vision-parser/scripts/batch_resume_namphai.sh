@@ -1,67 +1,152 @@
 #!/usr/bin/env bash
 # batch_resume_namphai.sh — resume the Nam-phái batch safely.
 #
-# Interim driver: carries the logic proven over 62 converted files in
-# /tmp/pdf_convert_v5.sh, with the three P1 defects fixed, until the plan in
-# plans/260802-2114-pdf-convert-batch-mode-hardening/ lands `run-folder.sh --batch`.
+# Interim driver: carries the logic proven over the earlier Nam-phái run, with
+# the defects that run exposed fixed, until the plan in
+# plans/260802-2114-pdf-convert-batch-mode-hardening/ folds it into
+# `run-folder.sh --batch` with tests.
 #
-# Differences from v5 that matter:
-#   1. is_converted() matches by DOCUMENT NUMBER (^\d{3}), not by slugified stem.
-#      v5's stem match only recognised 13 of the 62 finished files because
-#      Vietnamese diacritics slugify differently from the stored output names —
-#      running v5 as-is would re-convert 49 files and burn quota for nothing.
-#   2. cleanup only stops units owned by this run. v5 used `pkill -f
-#      batch_supervisor`, which kills any user's supervisor (P1-2).
-#   3. post-processing runs under a cgroup cap and the venv python that pins
-#      PyMuPDF, instead of uncapped system python3 (P1-1).
-#   4. a cooldown between files keeps the request rate close to interactive use.
+# What the earlier driver (/tmp/pdf_convert_v5.sh) got wrong, and what changed:
+#
+#   1. It decided "already converted?" by slugifying the filename stem.
+#      Vietnamese diacritics slugify differently from the stored output names,
+#      so it recognised 13 of 62 finished documents and would have re-converted
+#      49 — burning paid quota and overwriting good output. Completion now comes
+#      from lib/batch_manifest, keyed on the document number plus source digest.
+#
+#   2. It counted output FILES, not pages. When the pipeline failed it merged
+#      whatever pages existed and logged success: 22 of its 62 "finished"
+#      documents are short, one keeping 4 pages of 86. Completion now requires
+#      the pages on disk to cover the source PDF.
+#
+#   3. It ran `systemctl --user stop 'pdfc-*'` and `pkill -f batch_supervisor`,
+#      killing any user's supervisor regardless of owner. Cleanup now delegates
+#      to sweep_orphaned_units(), which verifies ownership and refuses on
+#      mismatch, and never touches a lease that is still running.
+#
+#   4. It called step3_merge.py directly with uncapped system python3. This
+#      driver calls no post-processing; run-folder.sh's pipeline already runs
+#      merge inside a bounded transient service.
+#
+#   5. Ghostscript can silently emit a short PDF (an out-of-range -dFirstPage
+#      still exits 0), which is how several truncations began. Every split part
+#      is now page-counted before it is converted.
 set -uo pipefail
+
+DRY_RUN=0
+case "${1:-}" in
+  --dry-run) DRY_RUN=1 ;;
+  "") ;;
+  *) echo "Usage: $0 [--dry-run]" >&2; exit 2 ;;
+esac
 
 SOURCE_DIR="${PDF_BATCH_SOURCE:-/home/dung/ANTIGRAVITY/Nam phái (chưa convert)}"
 OUTPUT_DIR="${PDF_OUTPUT_DIR:-/home/dung/ANTIGRAVITY/SÁCH CONVERT/Tử vi Nam phái (Tam hợp phái)}"
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LOG_FILE="${PDF_BATCH_LOG:-/home/dung/ANTIGRAVITY/pdf_convert_namphai.log}"
+STATE_ROOT="${PDF_STATE_ROOT:-${XDG_STATE_HOME:-$HOME/.local/state}/pdf-convert}"
 MAX_PAGES="${PDF_BATCH_MAX_PAGES:-250}"
 COOLDOWN="${PDF_BATCH_COOLDOWN:-30}"
 BACKOFF="${PDF_BATCH_BACKOFF:-900}"
 
-PYTHON="$HOME/.claude/skills/.venv/bin/python3"
-[ -x "$PYTHON" ] || PYTHON="$(command -v python3)"
+# The manifest is batch state, not a conversion artifact. Keeping it out of the
+# library directory also keeps the supervisor's "state and output must not
+# overlap" invariant true.
+MANIFEST_DIR="$STATE_ROOT/batch"
+
+PYTHON="${PDF_PYTHON:-$HOME/.claude/skills/.venv/bin/python3}"
+# Fall back to the system interpreter only when no interpreter was requested.
+# An explicit PDF_PYTHON that does not exist is an operator mistake: silently
+# substituting a different interpreter would run the batch against the wrong
+# dependency set.
+if [ ! -x "$PYTHON" ]; then
+  if [ -n "${PDF_PYTHON:-}" ]; then
+    echo "pdf-convert: PDF_PYTHON không chạy được: $PDF_PYTHON" >&2
+    exit 2
+  fi
+  PYTHON="$(command -v python3 2>/dev/null || true)"
+fi
+# Without a working interpreter every completion check would fail open and the
+# whole corpus would be re-converted. Refuse to start instead.
+if [ -z "$PYTHON" ] || ! "$PYTHON" -c 'import sys' 2>/dev/null; then
+  echo "pdf-convert: không tìm thấy python khả dụng (PDF_PYTHON=${PDF_PYTHON:-unset})" >&2
+  exit 2
+fi
+if ! "$PYTHON" -c "import sys; sys.path.insert(0, '$SCRIPT_DIR'); import lib.batch_manifest" 2>/dev/null; then
+  echo "pdf-convert: không import được lib.batch_manifest từ $SCRIPT_DIR" >&2
+  exit 2
+fi
 
 export PDF_SOFT_QA_POLICY="${PDF_SOFT_QA_POLICY:-allow-with-warning}"
 export PDF_MODEL="${PDF_MODEL:-gemini-3.1-pro-high}"
 export PDF_OUTPUT_DIR="$OUTPUT_DIR"
+export PDF_STATE_ROOT="$STATE_ROOT"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 
 SPLIT_DIR="$XDG_RUNTIME_DIR/pdf-split-work"
 
 log() { echo "[$(date '+%F %H:%M:%S')] $*" | tee -a "$LOG_FILE" >&2; }
 
-[ -d "$SOURCE_DIR" ] || { log "❌ không thấy source: $SOURCE_DIR"; exit 2; }
-mkdir -p "$OUTPUT_DIR" "$SPLIT_DIR"
+[ -d "$SOURCE_DIR" ] || { echo "pdf-convert: không thấy source: $SOURCE_DIR" >&2; exit 2; }
+mkdir -p "$OUTPUT_DIR" "$SPLIT_DIR" "$MANIFEST_DIR" || exit 2
+[ -w "$OUTPUT_DIR" ] || { echo "pdf-convert: không ghi được vào $OUTPUT_DIR" >&2; exit 2; }
 
-# Stop only what this user's batch left behind.  Never `pkill` by process name:
-# that reaches into other owners' supervisors (P1-2).
-cleanup_own_units() {
-  local unit
-  while read -r unit; do
-    [ -n "$unit" ] && systemctl --user stop "$unit" 2>/dev/null
-  done < <(systemctl --user list-units 'pdfc*' --no-legend --all 2>/dev/null | awk '{print $1}')
-  systemctl --user reset-failed 2>/dev/null || true
+# Run a bookkeeping helper against lib/batch_manifest.
+manifest_py() {
+  "$PYTHON" -c "
+import sys
+sys.path.insert(0, '$SCRIPT_DIR')
+exec(sys.stdin.read())
+" "$@"
 }
+
+# ---------------------------------------------------------------- housekeeping
+
+# Stop only what a previous run of *this* batch left behind.
+#
+# The supervisor already ships the correct primitive: sweep_orphaned_units()
+# stops units whose `pdfc-<owner>-` prefix AND lease owner both prove ownership,
+# and raises if the lease belongs to someone else. A live supervisor holds its
+# lease with status "running", so a concurrent batch is never swept.
+cleanup_own_units() {
+  local rc=0
+  manifest_py "$STATE_ROOT/owner-lease.json" <<'PY' 2>>"$LOG_FILE" || rc=$?
+import json, sys
+from pathlib import Path
+from lib.resource_service import sweep_orphaned_units
+
+lease_path = Path(sys.argv[1])
+if not lease_path.exists():
+    raise SystemExit(0)
+try:
+    lease = json.loads(lease_path.read_text(encoding="utf-8"))
+except (OSError, json.JSONDecodeError):
+    raise SystemExit(0)
+owner = lease.get("owner")
+if not isinstance(owner, str) or not owner:
+    raise SystemExit(0)
+if lease.get("status") == "running":
+    print(f"[cleanup] lease {owner} vẫn running — không dọn", file=sys.stderr)
+    raise SystemExit(0)
+stopped = sweep_orphaned_units(owner, lease)
+if stopped:
+    print(f"[cleanup] đã dọn {len(stopped)} unit của owner {owner}", file=sys.stderr)
+PY
+  [ "$rc" -eq 0 ] || log "   ⚠ cleanup báo lỗi (rc=$rc) — xem log, vẫn chạy tiếp"
+  # Scope the reset so other user units keep their failed state.
+  systemctl --user reset-failed 'pdfc-*' 2>/dev/null || true
+}
+
+# ---------------------------------------------------------------- identity
 
 # Document number is the stable identity across splits, diacritics, and the
-# job_id in output filenames.  Every source file is named "NNN - title.pdf".
-doc_number() { printf '%s' "$1" | grep -oE '^[0-9]{3}' || true; }
+# job_id in output filenames. Source files are named "NNN - title.pdf".
+doc_number() { printf '%s' "$1" | grep -oE '^[0-9]{3}' | head -1; }
 
-is_converted() {
-  local num="$1"
-  [ -n "$num" ] || return 1
-  ls "$OUTPUT_DIR"/${num}*.json 2>/dev/null \
-    | grep -v -e provenance -e quality | head -1 | grep -q .
-}
+sha256_of() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
 
-get_pages() {
+page_count_of() {
   local pdf="$1" pages
   pages=$(pdfinfo "$pdf" 2>/dev/null | awk '/^Pages:/{print $2}')
   [[ "$pages" =~ ^[0-9]+$ ]] || pages=$(pdfinfo -upw "" "$pdf" 2>/dev/null | awk '/^Pages:/{print $2}')
@@ -71,106 +156,231 @@ get_pages() {
   printf '%s' "$pages"
 }
 
-# One conversion attempt.  Exit code 75 signals "quota/rate limited, back off".
+# ---------------------------------------------------------------- completion
+
+# Exit 0 = already converted with full page coverage, 1 = needs conversion.
+# Outputs produced before the manifest existed are adopted here, but only when
+# their pages cover the source.
+is_converted() {
+  local num="$1" basename="$2" digest="$3" pages="$4"
+  [ -n "$num" ] || return 1
+  manifest_py "$MANIFEST_DIR" "$OUTPUT_DIR" "$num" "$basename" "$digest" "$pages" <<'PY' 2>>"$LOG_FILE"
+import sys
+from lib.batch_manifest import ManifestError, adopt_existing_outputs, is_complete, quarantine
+
+state_dir, out_dir, num, basename, digest, pages = sys.argv[1:7]
+pages = int(pages)
+try:
+    if is_complete(state_dir, out_dir, num, digest, pages):
+        raise SystemExit(0)
+    if adopt_existing_outputs(state_dir, out_dir, num, source_basename=basename,
+                              source_sha256=digest, source_pages=pages):
+        raise SystemExit(0)
+except ManifestError as error:
+    # A corrupt manifest must not be read as "nothing is done" — that would
+    # re-convert the whole corpus. Quarantine it and rebuild from disk.
+    spoiled = quarantine(state_dir)
+    print(f"[manifest] hỏng ({error}); đã tách sang {spoiled}", file=sys.stderr)
+    raise SystemExit(1)
+raise SystemExit(1)
+PY
+}
+
+# Record a finished document. Refuses anything short of full page coverage, so
+# an interrupted or truncated conversion is retried on the next run.
+record_done() {
+  local num="$1" basename="$2" digest="$3" pages="$4" parts="$5"; shift 5
+  manifest_py "$MANIFEST_DIR" "$OUTPUT_DIR" "$num" "$basename" "$digest" "$pages" "$parts" "$@" \
+    <<'PY' 2>>"$LOG_FILE"
+import sys
+from lib.batch_manifest import ManifestError, record
+
+state_dir, out_dir, num, basename, digest, pages, parts = sys.argv[1:8]
+outputs = sys.argv[8:]
+if not outputs:
+    print(f"[manifest] {num}: không có output để ghi nhận", file=sys.stderr)
+    raise SystemExit(1)
+try:
+    record(state_dir, out_dir, num, source_basename=basename, source_sha256=digest,
+           source_pages=int(pages), outputs=outputs, parts=int(parts))
+except ManifestError as error:
+    print(f"[manifest] {num}: {error}", file=sys.stderr)
+    raise SystemExit(1)
+PY
+}
+
+# Output filenames carry a job_id the driver cannot predict, so a document's
+# outputs are found by listing what appeared for its number.
+outputs_for() {
+  manifest_py "$OUTPUT_DIR" "$1" <<'PY' 2>>"$LOG_FILE"
+import sys
+from lib.batch_manifest import find_outputs
+for name in find_outputs(sys.argv[1], sys.argv[2]):
+    print(name)
+PY
+}
+
+# ---------------------------------------------------------------- conversion
+
+# One conversion attempt. Exit 75 signals "quota/rate limited, back off".
+# The attempt's own output is captured separately so quota detection cannot be
+# confused by unrelated lines already in the shared log.
 convert_one() {
-  local pdf="$1" label="$2" rc
+  local pdf="$1" label="$2" rc attempt_log
+  attempt_log="$(mktemp "${TMPDIR:-/tmp}/pdfconv-attempt.XXXXXX")"
   log "   → convert: $label"
   cleanup_own_units
-  bash "$REPO_DIR/run-folder.sh" --file "$pdf" >>"$LOG_FILE" 2>&1
+  bash "$REPO_DIR/run-folder.sh" --file "$pdf" >"$attempt_log" 2>&1
   rc=$?
+  cat "$attempt_log" >>"$LOG_FILE"
   if [ "$rc" -eq 0 ]; then
+    rm -f "$attempt_log"
     log "   ✅ xong: $label"
     return 0
   fi
-  if tail -40 "$LOG_FILE" | grep -qiE "quota|rate.?limit|429|resource_exhausted"; then
+  if grep -qiE "quota|rate.?limit|429|resource_exhausted" "$attempt_log"; then
+    rm -f "$attempt_log"
     log "   ⏳ quota/rate limit ở: $label"
     return 75
   fi
+  rm -f "$attempt_log"
   log "   ❌ fail (rc=$rc): $label"
   return 1
 }
 
+# Convert one target, retrying only on quota exhaustion.
+attempt_file() {
+  local target="$1" label="$2" tries=0 rc
+  while [ "$tries" -lt 3 ]; do
+    convert_one "$target" "$label"; rc=$?
+    [ "$rc" -eq 75 ] || return "$rc"
+    tries=$((tries + 1))
+    log "   ⏳ nghỉ ${BACKOFF}s rồi thử lại ($tries/3)"
+    sleep "$BACKOFF"
+  done
+  log "   ❌ vẫn bị giới hạn sau 3 lần: $label"
+  return 1
+}
+
+# ---------------------------------------------------------------- main
+
 log "=========================================="
 log " Nam phái resume | model=$PDF_MODEL | cooldown=${COOLDOWN}s"
-log " out: $OUTPUT_DIR"
+log " out:      $OUTPUT_DIR"
+log " manifest: $MANIFEST_DIR"
 log "=========================================="
 
 mapfile -t FILES < <(cd "$SOURCE_DIR" && for f in *.pdf; do
-  [ -f "$f" ] && printf '%s|%s\n' "$(stat -c%s "$f")" "$f"
+  [ -f "$f" ] && printf '%s|%s\n' "$(stat -c%s "$f" 2>/dev/null || echo 0)" "$f"
 done | sort -t'|' -k1 -n | cut -d'|' -f2-)
 
 total=${#FILES[@]}
-idx=0; ok=0; skip=0; fail=0; backoffs=0
+idx=0; ok=0; skip=0; fail=0
 
 for fname in "${FILES[@]}"; do
   idx=$((idx + 1))
   num="$(doc_number "$fname")"
-
-  if is_converted "$num"; then
-    skip=$((skip + 1))
-    continue
-  fi
-
   src="$SOURCE_DIR/$fname"
-  pages=$(get_pages "$src")
-  mb=$(( $(stat -c%s "$src") / 1048576 ))
-  log ""
-  log ">>> [$idx/$total] $fname (${pages}p, ${mb}MB)"
 
+  if [ -z "$num" ]; then
+    log ">>> [$idx/$total] $fname — ⏭ bỏ qua: tên không có số hiệu 'NNN - '"
+    skip=$((skip + 1)); continue
+  fi
+
+  digest="$(sha256_of "$src")"
+  if [ -z "$digest" ]; then
+    log ">>> [$idx/$total] $fname — ⏭ bỏ qua: không đọc được file"
+    skip=$((skip + 1)); continue
+  fi
+
+  pages="$(page_count_of "$src")"
   if [ "$pages" -le 0 ]; then
-    log "   ⏭ bỏ qua: không đọc được số trang (PDF mã hoá/hỏng)"
-    skip=$((skip + 1))
+    log ">>> [$idx/$total] $fname — ⏭ bỏ qua: không đọc được số trang (PDF mã hoá/hỏng)"
+    skip=$((skip + 1)); continue
+  fi
+
+  if is_converted "$num" "$fname" "$digest" "$pages"; then
+    skip=$((skip + 1)); continue
+  fi
+
+  size_bytes="$(stat -c%s "$src" 2>/dev/null || echo 0)"
+
+  if [ "$DRY_RUN" -eq 1 ]; then
+    if [ "$pages" -le "$MAX_PAGES" ]; then
+      plan="1 phần"
+    else
+      plan="$(( (pages + MAX_PAGES - 1) / MAX_PAGES )) phần"
+    fi
+    log ">>> [$idx/$total] SẼ CONVERT: $fname (${pages}p, $((size_bytes / 1048576))MB, $plan)"
+    fail=$((fail + 1))   # counted as "chưa xong" for the summary
     continue
   fi
 
-  attempt_file() {   # retries one target with quota backoff
-    local target="$1" label="$2" tries=0 rc
-    while [ "$tries" -lt 3 ]; do
-      convert_one "$target" "$label"; rc=$?
-      [ "$rc" -eq 75 ] || return "$rc"
-      tries=$((tries + 1)); backoffs=$((backoffs + 1))
-      log "   ⏳ nghỉ ${BACKOFF}s rồi thử lại ($tries/3)"
-      sleep "$BACKOFF"
-    done
-    log "   ❌ vẫn bị giới hạn sau 3 lần: $label"
-    return 1
-  }
+  log ""
+  log ">>> [$idx/$total] $fname (${pages}p, $((size_bytes / 1048576))MB)"
 
+  n_parts=1
+  converted=0
   if [ "$pages" -le "$MAX_PAGES" ]; then
-    if attempt_file "$src" "$fname"; then ok=$((ok + 1)); else fail=$((fail + 1)); fi
+    attempt_file "$src" "$fname" && converted=1
   else
     # Split to stay under SESSION_LAUNCHES_PER_FILE=256 (one agy session per slice).
-    parts=$(( (pages + MAX_PAGES - 1) / MAX_PAGES ))
-    span=$(( (pages + parts - 1) / parts ))
-    stem=$(printf '%s' "${fname%.pdf}" | sed 's/[^a-zA-Z0-9_-]/_/g')
-    log "   ✂ tách ${pages}p → $parts phần (~${span}p)"
+    n_parts=$(( (pages + MAX_PAGES - 1) / MAX_PAGES ))
+    span=$(( (pages + n_parts - 1) / n_parts ))
+    stem="$(printf '%s' "${fname%.pdf}" | sed 's/[^a-zA-Z0-9_-]/_/g' | cut -c1-40)"
+    log "   ✂ tách ${pages}p → $n_parts phần (~${span}p)"
     part_ok=1
-    for i in $(seq 1 "$parts"); do
+    for i in $(seq 1 "$n_parts"); do
       start=$(( (i - 1) * span + 1 )); end=$(( i * span ))
       [ "$end" -gt "$pages" ] && end="$pages"
-      part="$SPLIT_DIR/${stem}_part${i}.pdf"
-      gs -dBATCH -dNOPAUSE -dQUIET -sDEVICE=pdfwrite \
-         -dFirstPage="$start" -dLastPage="$end" \
-         -sOutputFile="$part" -f "$src" 2>/dev/null
-      [ -f "$part" ] || { log "   ❌ tách phần $i thất bại"; part_ok=0; break; }
-      log "   phần $i/$parts: trang $start-$end"
-      attempt_file "$part" "$fname part$i/$parts" || part_ok=0
+      expected=$(( end - start + 1 ))
+      part="$SPLIT_DIR/${num}_${stem}_part${i}.pdf"
+      rm -f "$part"
+      if ! gs -dBATCH -dNOPAUSE -dQUIET -sDEVICE=pdfwrite \
+              -dFirstPage="$start" -dLastPage="$end" \
+              -sOutputFile="$part" -f "$src" 2>>"$LOG_FILE"; then
+        log "   ❌ gs lỗi ở phần $i"; part_ok=0; break
+      fi
+      # gs exits 0 even when the range lands outside the document, so verify the
+      # part actually holds the pages asked for. Several truncated books in the
+      # library began exactly here.
+      got="$(page_count_of "$part")"
+      if [ "$got" -ne "$expected" ]; then
+        log "   ❌ phần $i cắt cụt: ${got}/${expected} trang — dừng cuốn này"
+        rm -f "$part"; part_ok=0; break
+      fi
+      log "   phần $i/$n_parts: trang $start-$end (${got}p)"
+      attempt_file "$part" "$fname part$i/$n_parts" || part_ok=0
       rm -f "$part"
       [ "$part_ok" -eq 1 ] || break
       sleep "$COOLDOWN"
     done
-    if [ "$part_ok" -eq 1 ]; then ok=$((ok + 1)); else fail=$((fail + 1)); fi
+    [ "$part_ok" -eq 1 ] && converted=1
+  fi
+
+  # Record only when every part landed AND the pages cover the source. A
+  # half-converted book stays unrecorded so the next run picks it up.
+  if [ "$converted" -eq 1 ]; then
+    mapfile -t produced < <(outputs_for "$num")
+    if [ "${#produced[@]}" -gt 0 ] \
+       && record_done "$num" "$fname" "$digest" "$pages" "$n_parts" "${produced[@]}"; then
+      ok=$((ok + 1))
+      log "   📝 ghi nhận $num: ${#produced[@]} output / ${pages} trang"
+    else
+      fail=$((fail + 1))
+      log "   ⚠ $num convert xong nhưng chưa đủ trang — lần sau sẽ chạy lại"
+    fi
+  else
+    fail=$((fail + 1))
   fi
 
   cleanup_own_units
-  done_n=$(ls "$OUTPUT_DIR"/*.json 2>/dev/null | grep -v -e provenance -e quality | wc -l)
-  log ">>> tiến độ: $idx/$total | ok=$ok skip=$skip fail=$fail | output=$done_n"
+  log ">>> tiến độ: $idx/$total | ok=$ok skip=$skip fail=$fail"
   sleep "$COOLDOWN"
 done
 
 rm -rf "${SPLIT_DIR:?}"/* 2>/dev/null
 log ""
 log "=========================================="
-log " KẾT THÚC | ok=$ok skip=$skip fail=$fail backoff=$backoffs"
-log " output hiện có: $(ls "$OUTPUT_DIR"/*.json 2>/dev/null | grep -v -e provenance -e quality | wc -l)"
+log " KẾT THÚC | ok=$ok skip=$skip fail=$fail"
 log "=========================================="
