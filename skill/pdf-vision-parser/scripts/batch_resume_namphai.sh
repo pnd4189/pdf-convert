@@ -229,7 +229,7 @@ PY
 # The attempt's own output is captured separately so quota detection cannot be
 # confused by unrelated lines already in the shared log.
 convert_one() {
-  local pdf="$1" label="$2" rc attempt_log
+  local pdf="$1" label="$2" rc attempt_log reason
   attempt_log="$(mktemp "${TMPDIR:-/tmp}/pdfconv-attempt.XXXXXX")"
   log "   → convert: $label"
   cleanup_own_units
@@ -246,8 +246,13 @@ convert_one() {
     log "   ⏳ quota/rate limit ở: $label"
     return 75
   fi
+  # Surface the pipeline's own reason. Without it the log records only
+  # "fail (rc=1)" and every diagnosis has to be reconstructed from journalctl,
+  # which is how three separate causes stayed hidden behind one message.
+  reason="$(grep -oE 'pdf-convert:.*|safe PDF worker:.*' "$attempt_log" | tail -1 | cut -c1-160)"
   rm -f "$attempt_log"
   log "   ❌ fail (rc=$rc): $label"
+  [ -n "$reason" ] && log "      lý do: $reason"
   return 1
 }
 
