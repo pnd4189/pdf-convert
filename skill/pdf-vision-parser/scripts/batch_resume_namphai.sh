@@ -123,6 +123,55 @@ else:
 PY
 }
 clear_aborted_batch_ledger 2>>"$LOG_FILE"
+
+# Drop a per-file budget ledger whose slices have spent all three attempts and
+# produced nothing. Attempts are reserved before the model is called, so a run
+# that dies upstream — an aborted batch ledger, a mid-run agy update — still
+# burns them. 049 reached 83 spent launches across five dead slices without a
+# single page, and every retry after that failed instantly with "session-launch
+# budget exhausted": the driver would keep picking it and never move on.
+#
+# Only ledgers with no markdown to lose are cleared. A job holding pages (069
+# part2 has 92) is left alone; discarding it would throw away real work.
+clear_spent_job_ledgers() {
+  "$PYTHON" - "$STATE_ROOT" <<'PY' 2>>"$LOG_FILE"
+import json, shutil, sys
+from pathlib import Path
+
+SPENT = 3
+state = Path(sys.argv[1])
+jobs = state / "jobs"
+if not jobs.is_dir():
+    raise SystemExit(0)
+
+for job in sorted(jobs.iterdir()):
+    if not job.is_dir():
+        continue
+    try:
+        budget = json.loads((job / "runtime-budget.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        continue
+    launches = budget.get("slice_launches") or {}
+    if not any(count >= SPENT for count in launches.values()):
+        continue
+    work = state / "work" / job.name
+    pages = list(work.rglob("page_*.md")) + list((job / "pages").glob("page_*.md"))
+    name = "?"
+    try:
+        name = json.loads((job / "checkpoint.json").read_text(encoding="utf-8")).get("source", "?")
+        name = name.rsplit("/", 1)[-1]
+    except (OSError, json.JSONDecodeError):
+        pass
+    if pages:
+        print(f"[ledger] {name}: {len(pages)} trang đã có — giữ lại, không dọn", file=sys.stderr)
+        continue
+    shutil.rmtree(job, ignore_errors=True)
+    shutil.rmtree(work, ignore_errors=True)
+    spent = sum(1 for c in launches.values() if c >= SPENT)
+    print(f"[ledger] {name}: {spent} slice cạn lượt, 0 trang — đã dọn để chạy lại", file=sys.stderr)
+PY
+}
+clear_spent_job_ledgers
 mkdir -p "$OUTPUT_DIR" "$SPLIT_DIR" "$MANIFEST_DIR" || exit 2
 [ -w "$OUTPUT_DIR" ] || { echo "pdf-convert: không ghi được vào $OUTPUT_DIR" >&2; exit 2; }
 
