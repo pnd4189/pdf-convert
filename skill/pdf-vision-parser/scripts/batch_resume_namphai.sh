@@ -49,6 +49,9 @@ STATE_ROOT="${PDF_STATE_ROOT:-${XDG_STATE_HOME:-$HOME/.local/state}/pdf-convert}
 MAX_PAGES="${PDF_BATCH_MAX_PAGES:-250}"
 COOLDOWN="${PDF_BATCH_COOLDOWN:-30}"
 BACKOFF="${PDF_BATCH_BACKOFF:-900}"
+# Stop after this many documents are converted this run (0 = no limit). Useful
+# for a short supervised trial before committing quota to the whole corpus.
+MAX_FILES="${PDF_BATCH_MAX_FILES:-0}"
 
 # The manifest is batch state, not a conversion artifact. Keeping it out of the
 # library directory also keeps the supervisor's "state and output must not
@@ -376,6 +379,14 @@ for fname in "${FILES[@]}"; do
 
   cleanup_own_units
   log ">>> tiến độ: $idx/$total | ok=$ok skip=$skip fail=$fail"
+
+  attempted=$((ok + fail))
+  if [ "$DRY_RUN" -eq 0 ] && [ "$MAX_FILES" -gt 0 ] && [ "$attempted" -ge "$MAX_FILES" ]; then
+    log ""
+    log "⏹ dừng theo PDF_BATCH_MAX_FILES=$MAX_FILES (đã xử lý $attempted tài liệu)"
+    break
+  fi
+
   sleep "$COOLDOWN"
 done
 
