@@ -92,6 +92,37 @@ SPLIT_DIR="$XDG_RUNTIME_DIR/pdf-split-work"
 log() { echo "[$(date '+%F %H:%M:%S')] $*" | tee -a "$LOG_FILE" >&2; }
 
 [ -d "$SOURCE_DIR" ] || { echo "pdf-convert: không thấy source: $SOURCE_DIR" >&2; exit 2; }
+
+# Clear a batch ledger left behind by a killed run. The supervisor refuses to
+# start while one exists ("an unfinished durable batch belongs to another
+# invocation"), and it refuses per document, so every book fails in about two
+# seconds — nine in a row after a pkill on 2026-08-03, none of which reached the
+# model. Only an "aborted" ledger is cleared; a "running" one belongs to a live
+# batch and must be left alone.
+clear_aborted_batch_ledger() {
+  local ledger="$STATE_ROOT/active-batch.json"
+  [ -f "$ledger" ] || return 0
+  if [ -n "$(pgrep -f 'batch_supervisor' 2>/dev/null)" ]; then
+    echo "pdf-convert: có supervisor đang chạy — không dọn ledger" >&2
+    return 0
+  fi
+  "$PYTHON" - "$ledger" <<'PY'
+import json, sys
+from pathlib import Path
+path = Path(sys.argv[1])
+try:
+    status = json.loads(path.read_text(encoding="utf-8")).get("status")
+except (OSError, json.JSONDecodeError):
+    status = "unreadable"
+if status in {"aborted", "unreadable"}:
+    path.unlink(missing_ok=True)
+    path.with_name(f".{path.name}.lock").unlink(missing_ok=True)
+    print(f"[ledger] đã dọn batch cũ (status={status})", file=sys.stderr)
+else:
+    print(f"[ledger] giữ nguyên (status={status})", file=sys.stderr)
+PY
+}
+clear_aborted_batch_ledger 2>>"$LOG_FILE"
 mkdir -p "$OUTPUT_DIR" "$SPLIT_DIR" "$MANIFEST_DIR" || exit 2
 [ -w "$OUTPUT_DIR" ] || { echo "pdf-convert: không ghi được vào $OUTPUT_DIR" >&2; exit 2; }
 
