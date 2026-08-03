@@ -81,6 +81,19 @@ if ! "$PYTHON" -c "import sys; sys.path.insert(0, '$SCRIPT_DIR'); import lib.bat
   exit 2
 fi
 
+# Cap the supervisor's aggregate memory well below what the host can spare.
+#
+# The supervisor computes this once and freezes it, then re-validates the frozen
+# value against current headroom before every stage. Left to derive its own cap
+# from a quiet moment, it claims nearly all free memory — and the next time a
+# browser or editor takes a gigabyte, the frozen cap no longer fits and the run
+# dies with "current host available memory is below the safe launch reserve".
+# Observed on 2026-08-03 at 18:53 with 22G still free.
+#
+# 12G leaves room for the desktop to breathe while staying far above the 4G a
+# worker needs. Raise it via PDF_AGGREGATE_MEMORY_MAX for a machine with more
+# headroom, or lower it when sharing the box.
+export PDF_AGGREGATE_MEMORY_MAX="${PDF_AGGREGATE_MEMORY_MAX:-$((12 * 1024 * 1024 * 1024))}"
 export PDF_SOFT_QA_POLICY="${PDF_SOFT_QA_POLICY:-allow-with-warning}"
 export PDF_MODEL="${PDF_MODEL:-gemini-3.1-pro-high}"
 export PDF_OUTPUT_DIR="$OUTPUT_DIR"
@@ -403,6 +416,14 @@ for fname in "${FILES[@]}"; do
     fail=$((fail + 1))   # counted as "chưa xong" for the summary
     continue
   fi
+
+  # The supervisor freezes its aggregate memory cap at startup and re-checks it
+  # against current host headroom before every stage. Ordinary desktop memory
+  # movement can make that frozen cap no longer fit, and it exits with "current
+  # host available memory is below the safe launch reserve" — leaving an
+  # 'aborted' batch ledger that makes every later book fail in two seconds.
+  # Clearing it here, between books, keeps one memory blip from killing the run.
+  clear_aborted_batch_ledger 2>>"$LOG_FILE"
 
   log ""
   log ">>> [$idx/$total] $fname (${pages}p, $((size_bytes / 1048576))MB)"
