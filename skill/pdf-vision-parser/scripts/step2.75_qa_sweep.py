@@ -61,8 +61,12 @@ def _validate_box(box_str: str) -> bool:
 MD_TABLE_RE = re.compile(r"\|[\s-]*-{3,}[\s-]*\|")
 TABLE_HTML_RE = re.compile(r"<table[^>]*>", re.IGNORECASE)
 TABLE_ID_RE = re.compile(r"<table[^>]+id\s*=\s*['\"]\d+-\d+['\"]", re.IGNORECASE)
-TD_TAG_RE = re.compile(r"<t[dh][^>]*>", re.IGNORECASE)
-TD_WITH_ID_RE = re.compile(r"<t[dh][^>]*id\s*=\s*['\"]\d+-\d+['\"][^>]*>", re.IGNORECASE)
+# The tag name must end here: without the lookahead, `<t[dh][^>]*>` also matches
+# <thead>, <tbody> and <tfoot>, which carry no id and are not data cells. Every
+# table using <thead> was then reported as one cell short of grounded and failed
+# QA on a defect the model could not fix, exhausting its retries.
+TD_TAG_RE = re.compile(r"<t[dh](?=[\s/>])[^>]*>", re.IGNORECASE)
+TD_WITH_ID_RE = re.compile(r"<t[dh](?=[\s/>])[^>]*id\s*=\s*['\"]\d+-\d+['\"][^>]*>", re.IGNORECASE)
 BLANK_PAGE_RE = re.compile(r"<!--\s*TRANG TRỐNG\s*-\s*ĐÃ XÁC MINH\s*-->")
 # Pages that the driver has already marked as "force-accepted" (stuck after
 # all retries). QA must not loop on these; they're already partial output.
