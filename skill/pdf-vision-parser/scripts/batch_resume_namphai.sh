@@ -327,6 +327,12 @@ for fname in "${FILES[@]}"; do
   log ""
   log ">>> [$idx/$total] $fname (${pages}p, $((size_bytes / 1048576))MB)"
 
+  # Outputs that already exist for this number before we start. A truncated
+  # conversion from an earlier driver sits beside the new one under a different
+  # slugified name, and counting both would let a short run pass by borrowing
+  # the old file's pages (076: 8 stale pages + 120 fresh counted as 128/120).
+  mapfile -t pre_existing < <(outputs_for "$num")
+
   n_parts=1
   converted=0
   if [ "$pages" -le "$MAX_PAGES" ]; then
@@ -369,7 +375,13 @@ for fname in "${FILES[@]}"; do
   # Record only when every part landed AND the pages cover the source. A
   # half-converted book stays unrecorded so the next run picks it up.
   if [ "$converted" -eq 1 ]; then
-    mapfile -t produced < <(outputs_for "$num")
+    mapfile -t all_now < <(outputs_for "$num")
+    # Record only what this run produced, so coverage reflects this conversion.
+    mapfile -t produced < <(
+      printf '%s\n' "${all_now[@]}" | grep -vxF -f <(printf '%s\n' "${pre_existing[@]}") 2>/dev/null
+    )
+    # A rerun that overwrote its own output in place produces no new name.
+    [ "${#produced[@]}" -eq 0 ] && produced=("${all_now[@]}")
     if [ "${#produced[@]}" -gt 0 ] \
        && record_done "$num" "$fname" "$digest" "$pages" "$n_parts" "${produced[@]}"; then
       ok=$((ok + 1))
