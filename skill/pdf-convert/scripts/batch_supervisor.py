@@ -50,7 +50,7 @@ from lib.resource_evidence import is_complete
 from lib.resource_service import parent_unit_properties
 from step3_merge import validate_output_artifact
 
-PIPELINE_VERSION = 4
+PIPELINE_VERSION = 5
 COMPLETION_LEDGER_MAX_ENTRIES = 1_000
 COMPLETION_LEDGER_MAX_BYTES = 64 * 1024**2
 DRY_RUN_PLAN_MAX_BYTES = 16 * 1024**2
@@ -611,7 +611,8 @@ def _reconcile_stale_jobs(state_root: Path) -> None:
 
 
 def _configured_models() -> list[str]:
-    models = [os.environ.get("PDF_MODEL", "gemini-3.1-pro-high")]
+    primary = os.environ.get("PDF_VERTEX_MODEL") or os.environ.get("PDF_MODEL") or "gemini-2.5-pro"
+    models = [primary]
     fallback = os.environ.get("PDF_FALLBACK")
     if fallback:
         models.append(fallback)
@@ -944,9 +945,9 @@ class BatchSupervisor:
                     else:
                         command = [*worker_command, snapshot["snapshot"]]
                     allow = ("HOME", "PATH", "LANG", "LC_ALL", "XDG_RUNTIME_DIR", "PDF_MODEL",
-                             "PDF_FALLBACK", "PDF_TIMEOUT", "PDF_AGY_BIN", "PDF_SOFT_QA_POLICY",
-                             "PDF_AGY_SKIP_PERMISSIONS", "PDF_PARENT_UNIT",
-                             "PDF_AGGREGATE_MEMORY_MAX")
+                             "PDF_VERTEX_MODEL", "PDF_VERTEX_GATE_URL", "PDF_VERTEX_PROJECT",
+                             "PDF_FALLBACK", "PDF_TIMEOUT", "PDF_SOFT_QA_POLICY",
+                             "PDF_EXPORT_V2", "PDF_PARENT_UNIT", "PDF_AGGREGATE_MEMORY_MAX")
                     worker_env = {key: os.environ[key] for key in allow if key in os.environ}
                     worker_env["PDF_PARENT_UNIT"] = owned_unit
                     worker_limits = self.worker_limits or _worker_limits(stage="file")
@@ -1107,8 +1108,8 @@ def _worker_resource_limits(stage: str = "file", *, frozen_cap: bool = False) ->
     return limits
 
 
-def _worker_limits() -> Any:
-    return _worker_resource_limits().worker
+def _worker_limits(stage: str = "file") -> Any:
+    return _worker_resource_limits(stage=stage).worker
 
 
 def _source_matches(job: Job) -> bool:
@@ -1211,8 +1212,9 @@ def launch_supervisor_service(arguments: list[str]) -> int:
     command = [sys.executable, str(Path(__file__).resolve()), "--inside-service", "--owner", owner, *arguments]
     allow = ("HOME", "PATH", "LANG", "LC_ALL", "XDG_RUNTIME_DIR", "XDG_STATE_HOME",
              "PDF_STATE_ROOT", "PDF_OUTPUT_DIR", "PDF_CONVERT_INVOCATION_CWD", "PDF_MODEL",
-             "PDF_FALLBACK", "PDF_TIMEOUT", "PDF_AGY_BIN", "PDF_SOFT_QA_POLICY",
-             "PDF_AGY_SKIP_PERMISSIONS", "PDF_AGGREGATE_MEMORY_MAX")
+             "PDF_VERTEX_MODEL", "PDF_VERTEX_GATE_URL", "PDF_VERTEX_PROJECT",
+             "PDF_FALLBACK", "PDF_TIMEOUT", "PDF_SOFT_QA_POLICY", "PDF_EXPORT_V2",
+             "PDF_AGGREGATE_MEMORY_MAX")
     service_env = {key: os.environ[key] for key in allow if key in os.environ}
     service_env["PDF_AGGREGATE_MEMORY_MAX"] = str(batch_resources.aggregate_memory_max)
     launch_started = time.time()

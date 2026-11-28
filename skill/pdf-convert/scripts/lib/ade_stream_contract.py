@@ -8,7 +8,10 @@ import re
 
 from .json_token_cursor import CAPTURE_BYTES, JsonTokenCursor
 
-ID_RE = re.compile(r"(0|[1-9][0-9]*)-(0|[1-9][0-9]*)\Z")
+# Accept unique page-scoped IDs:
+#   - canonical numeric ordinals without leading zeros: `0-0`, `41-17`
+#   - structured suffixes starting with a letter: `0-t1-r0-c0`, `41-cell-2`
+ID_RE = re.compile(r"(0|[1-9][0-9]*)-(?:(0|[1-9][0-9]*)|([a-z][a-z0-9_-]{0,31}))\Z")
 
 
 class _AdeParser(JsonTokenCursor):
@@ -22,8 +25,8 @@ class _AdeParser(JsonTokenCursor):
         self.section_counts: dict[str, int] = {}
         self.grounding_ids: set[bytes] = set()
         self.grounding_map_ids: set[bytes] = set()
-        self.grounding_sequences: dict[int, set[int]] = {}
-        self.grounding_map_sequences: dict[int, set[int]] = {}
+        self.grounding_pages: dict[int, set[bytes]] = {}
+        self.grounding_map_pages: dict[int, set[bytes]] = {}
         self.chunk_ids: set[bytes] = set()
 
     def parse_metadata(self) -> None:
@@ -129,18 +132,18 @@ class _AdeParser(JsonTokenCursor):
     def parse_map(self, name: str) -> None:
         count = 0
         ids = self.grounding_ids if name == "grounding" else self.grounding_map_ids
-        sequences = (self.grounding_sequences if name == "grounding"
-                     else self.grounding_map_sequences)
+        pages_map = (self.grounding_pages if name == "grounding"
+                     else self.grounding_map_pages)
         for key in self.members(track_duplicates=False):
             match = ID_RE.fullmatch(key)
             if not match or int(match.group(1)) not in self.page_set:
                 raise ValueError(f"ADE {name} key has an invalid page prefix or format")
-            page, ordinal = int(match.group(1)), int(match.group(2))
+            page = int(match.group(1))
             key_digest = hashlib.sha256(key.encode("utf-8")).digest()
             if key_digest in ids:
                 raise ValueError(f"ADE {name} keys are duplicated")
             ids.add(key_digest)
-            sequences.setdefault(page, set()).add(ordinal)
+            pages_map.setdefault(page, set()).add(key_digest)
             if self.skip_value() != "object":
                 raise ValueError(f"ADE {name} values must be objects")
             count += 1
@@ -172,13 +175,7 @@ class _AdeParser(JsonTokenCursor):
                 or self.section_counts.get("grounding") != self.metadata.get("grounded_elements")
                 or self.section_counts.get("grounding_map") != self.metadata.get("grounded_elements")):
             raise ValueError("ADE section counts do not match metadata")
-        for page, ordinals in self.grounding_sequences.items():
-            expected_zero = set(range(len(ordinals)))
-            expected_one = set(range(1, len(ordinals) + 1))
-            if len(ordinals) != len(set(ordinals)):
-                                print(f"DEBUG non-seq: page={page} ordinals={sorted(ordinals)[:30]}", file=__import__('sys').stderr)
-                                raise ValueError(f"ADE grounding IDs are not sequential (page {page})")
-        if self.grounding_sequences != self.grounding_map_sequences:
+        if self.grounding_pages != self.grounding_map_pages:
             raise ValueError("ADE grounding and grounding_map page IDs differ")
         if self.grounding_ids != self.grounding_map_ids:
             raise ValueError("ADE grounding and grounding_map IDs differ")

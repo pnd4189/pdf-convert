@@ -19,7 +19,9 @@ import re
 import shutil
 import stat
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -83,7 +85,7 @@ class ContentFailure(PipelineError):
 VISION_SOURCE_RE = re.compile(
     r"<!--\s*VISION_SOURCE\s*:\s*(.*?)\s+sha256=([0-9a-fA-F]{64})\s*-->", re.IGNORECASE
 )
-PIPELINE_VERSION = 4
+PIPELINE_VERSION = 5
 
 
 def _json(path: Path) -> dict:
@@ -388,34 +390,54 @@ def _load_template(slice_id: str, start: int, end: int, png: Path, md: Path, ren
     return template
 
 
-def _resolve_agy() -> Path:
-    configured = os.environ.get("PDF_AGY_BIN", str(Path.home() / ".local/bin/agy.real"))
-    binary = Path(configured).expanduser()
-    if not binary.is_absolute() or not binary.is_file() or not os.access(binary, os.X_OK):
-        raise PipelineError(f"PDF_AGY_BIN must name an executable real agy binary: {binary}")
-    resolved = binary.resolve(strict=True)
-    if resolved.name == "agy":
-        raise PipelineError("the agy shim is not an approved safe-batch binary; use agy.real")
-    if not resolved.is_file() or not os.access(resolved, os.X_OK):
-        raise PipelineError(f"resolved agy binary is not executable: {resolved}")
-    return resolved
+def _validate_vertex_gate_url() -> str:
+    """Enforce local vertex-gate routing (http://127.0.0.1:8795); never call agy.real -p or Google directly."""
+    from vertex_gate_vision import DEFAULT_GATE_URL, GateStopError, _validate_gate_url
+
+    raw_url = os.environ.get("PDF_VERTEX_GATE_URL", DEFAULT_GATE_URL)
+    try:
+        return _validate_gate_url(raw_url)
+    except GateStopError as exc:
+        raise PipelineError(str(exc)) from exc
 
 
-def _prepare_agy_home(slice_dir: Path) -> Path:
-    """Give each fresh agy process an ephemeral state database and token copy."""
-    token = Path.home() / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
-    if token.is_symlink() or not token.is_file() or token.stat().st_uid != os.getuid():
-        raise PipelineError("agy OAuth token is unavailable as a private regular file")
-    if token.stat().st_size > 1 * 1024 * 1024 or token.stat().st_mode & 0o077:
-        raise PipelineError("agy OAuth token has an unsafe size or mode")
-    home = slice_dir / "agy-home"
-    home.mkdir(mode=0o700, exist_ok=False)
-    destination = home / ".gemini" / "antigravity-cli" / token.name
-    _copy_atomic(token, destination)
-    os.chmod(destination, 0o600)
-    for name in (".config", ".local", ".cache"):
-        (home / name).mkdir(mode=0o700, exist_ok=True)
-    return home
+def _build_slice_scaffolds(source: Path, rendered: dict, scaffold_dir: Path) -> None:
+    """Compute per-page CV layout scaffolds for one slice and attach scaffold_path bindings."""
+    import fitz
+    from lib.cv_grounding import analyze_page_image, write_scaffold_json
+
+    scaffold_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    doc = fitz.open(source)
+    try:
+        for item in rendered.get("rendered_pages", []):
+            pid = int(item["page_id"])
+            scaffold = analyze_page_image(
+                item["png_path"],
+                page_id=pid,
+                pdf_path=source,
+                page_index=pid,
+                use_ocr=True,
+                pdf_doc=doc,
+            )
+            scaf_path = scaffold_dir / f"page_{pid}.scaffold.json"
+            write_scaffold_json(scaffold, scaf_path)
+            item["scaffold_path"] = str(scaf_path.resolve())
+    finally:
+        doc.close()
+
+
+def _venv_bind_root() -> tuple[Path, ...]:
+    """Expose the Python venv read-only inside ProtectHome=tmpfs if sys.executable lives under $HOME."""
+    exe = Path(sys.executable).resolve()
+    home = Path.home().resolve()
+    try:
+        exe.relative_to(home)
+    except ValueError:
+        return ()
+    # Bind the virtualenv root (two levels up from .../bin/python3) read-only so imports work
+    # without exposing ~/.gemini or Google credentials.
+    venv_root = exe.parent.parent
+    return (venv_root,) if venv_root.is_dir() else ()
 
 
 def _user_manager_paths() -> tuple[Path, Path]:
@@ -633,11 +655,12 @@ def _load_resume(state_dir: Path, canonical: Path, source_sha256: str, page_coun
 
 
 def _promote_slice(md_dir: Path, canonical: Path, expected_ids: list[str], rendered: dict,
-                   resume: dict, resume_path: Path, *, state_quota: int) -> None:
+                   resume: dict, resume_path: Path, *, state_quota: int,
+                   canonical_scaffolds: Path | None = None) -> None:
     items = rendered.get("rendered_pages", [])
     if not isinstance(items, list) or len(items) != len(expected_ids):
         raise PipelineError("render manifest has an unexpected number of pages")
-    bindings = {str(item.get("page_id")): item for item in items}
+    bindings = {str(item.get("page_id")): dict(item) for item in items}
     if set(bindings) != set(expected_ids):
         raise PipelineError("render manifest does not cover the exact slice page set")
     replacement_delta = 0
@@ -650,13 +673,21 @@ def _promote_slice(md_dir: Path, canonical: Path, expected_ids: list[str], rende
     if _tree_bytes(canonical.parent) + replacement_delta > state_quota:
         raise PipelineError("per-job retained checkpoint quota would be exceeded")
     promoted: dict[str, dict] = {}
+    if canonical_scaffolds is not None:
+        canonical_scaffolds.mkdir(mode=0o700, parents=True, exist_ok=True)
     for page_id in expected_ids:
         page = md_dir / f"page_{page_id}.md"
         if page.is_symlink() or not page.is_file() or page.stat().st_size > PAGE_MARKDOWN_BYTES:
             raise PipelineError(f"QA passed without a bounded page_{page_id}.md")
         destination = canonical / page.name
         _copy_atomic(page, destination)
-        promoted[page_id] = {"status": "complete", "binding": bindings[page_id],
+        binding = bindings[page_id]
+        scaf_src = binding.get("scaffold_path")
+        if canonical_scaffolds is not None and scaf_src and Path(str(scaf_src)).is_file():
+            scaf_dst = canonical_scaffolds / f"page_{page_id}.scaffold.json"
+            _copy_atomic(Path(str(scaf_src)), scaf_dst)
+            binding["scaffold_path"] = str(scaf_dst.resolve())
+        promoted[page_id] = {"status": "complete", "binding": binding,
                              "markdown_sha256": _sha256(destination)}
     resume["pages"].update(promoted)
     write_json_atomic(resume_path, resume)
@@ -672,7 +703,8 @@ def run_file(source: Path, state_dir: Path, output_dir: Path, *, owner: str, job
     final_output = output_dir / f"{output_name}.json"
     provenance = output_dir / f"{output_name}.provenance.json"
     source_sha256 = _sha256(source)
-    models = [os.environ.get("PDF_MODEL", "gemini-3.1-pro-high")]
+    primary_model = os.environ.get("PDF_VERTEX_MODEL") or os.environ.get("PDF_MODEL") or "gemini-2.5-pro"
+    models = [primary_model]
     fallback = os.environ.get("PDF_FALLBACK")
     if fallback:
         models.append(fallback)
@@ -706,25 +738,21 @@ def run_file(source: Path, state_dir: Path, output_dir: Path, *, owner: str, job
     minimum_launches = math.ceil(page_count / pages_per_slice)
     if minimum_launches > SESSION_LAUNCHES_PER_FILE:
         raise PipelineError(
-            f"PDF requires at least {minimum_launches} fresh agy sessions, above the "
+            f"PDF requires at least {minimum_launches} slice sessions, above the "
             f"per-file limit of {SESSION_LAUNCHES_PER_FILE}; split the PDF before retrying"
         )
-    agy = _resolve_agy()
-    agy_hash = _sha256(agy)
+    gate_url = _validate_vertex_gate_url()
+    vertex_project = os.environ.get("PDF_VERTEX_PROJECT", "project-b32d133a-6dcb-493e-b0a")
+    extractor_script = SCRIPT_DIR / "vertex_gate_vision.py"
+    extractor_hash = _sha256(extractor_script)
     prompt_hash = _sha256(SCRIPT_DIR / "ade_prompt_vision.txt")
     soft_policy = os.environ.get("PDF_SOFT_QA_POLICY", "reject")
-    agy_timeout = os.environ.get("PDF_TIMEOUT", "3h")
-    skip_permissions = os.environ.get("PDF_AGY_SKIP_PERMISSIONS", "1")
-    if not agy_timeout or len(agy_timeout) > 32:
-        raise PipelineError("PDF_TIMEOUT is missing or exceeds its bound")
-    if skip_permissions not in {"0", "1"}:
-        raise PipelineError("PDF_AGY_SKIP_PERMISSIONS must be 0 or 1")
     if soft_policy not in {"reject", "allow-with-warning"}:
         raise PipelineError("PDF_SOFT_QA_POLICY must be reject or allow-with-warning")
     aggregate_cap = os.environ.get("PDF_AGGREGATE_MEMORY_MAX", "unset")
     pipeline_policy = policy_fingerprint(model_set=models, dpi=dpi, slice_size=pages_per_slice,
                                          policy_version=PIPELINE_VERSION, prompt_sha256=prompt_hash,
-                                         agy_sha256=agy_hash, soft_qa_policy=soft_policy,
+                                         extractor_sha256=extractor_hash, soft_qa_policy=soft_policy,
                                          aggregate_memory_max=aggregate_cap,
                                          pixel_budget=int(profile.get("pixel_budget", 20_000_000)),
                                          slice_pixel_budget=int(profile.get("slice_pixel_budget", 40_000_000)),
@@ -739,19 +767,25 @@ def run_file(source: Path, state_dir: Path, output_dir: Path, *, owner: str, job
                                                          "batch": SESSION_LAUNCHES_PER_BATCH},
                                          runtime_limits={"file": FILE_RUNTIME_SECONDS,
                                                          "batch": BATCH_RUNTIME_SECONDS},
-                                         agy_timeout=agy_timeout,
-                                         skip_permissions=skip_permissions,
-                                         sandbox_profile="vision-af-inet-v1")
+                                         gate_url=gate_url,
+                                         sandbox_profile="vertex-gate-af-inet-v2")
     canonical = state_dir / "pages"
+    canonical_scaffolds = state_dir / "scaffolds"
     resume_path = state_dir / "resume.json"
     resume = _load_resume(state_dir, canonical, source_sha256, page_count, pipeline_policy)
-    for start in range(1, page_count + 1, pages_per_slice):
+    resume_lock = threading.Lock()
+    # Vertex-gate rule: NEVER run concurrent thread pools against http://127.0.0.1:8795.
+    # Always process slices strictly sequentially.
+
+    def _process_slice(start: int) -> None:
+        """Process one slice (pages start..end) via CV scaffold + local vertex-gate inside cgroups."""
         _check_deadline(deadline)
         end = min(page_count, start + pages_per_slice - 1)
         slice_id = f"slice-{start:05d}-{end:05d}"
         expected_ids = [str(page - 1) for page in range(start, end + 1)]
-        if all(page_id in resume["pages"] for page_id in expected_ids):
-            continue
+        with resume_lock:
+            if all(page_id in resume["pages"] for page_id in expected_ids):
+                return
         previous_signature = None
         completed = False
         for attempt in range(1, SESSION_LAUNCHES_PER_SLICE + 1):
@@ -759,9 +793,10 @@ def run_file(source: Path, state_dir: Path, output_dir: Path, *, owner: str, job
             slice_dir = runtime_job / slice_id / f"attempt-{attempt}"
             if slice_dir.exists() or slice_dir.is_symlink():
                 _remove_tree(slice_dir)
-            png_dir, md_dir = slice_dir / "png", slice_dir / "md"
+            png_dir, md_dir, scaf_dir = slice_dir / "png", slice_dir / "md", slice_dir / "scaffolds"
             png_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             md_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            scaf_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             page_rows = base_manifest.get("page_mapping", [])[start - 1:end]
             if len(page_rows) != len(expected_ids):
                 raise PipelineError("PDF metadata page mapping is incomplete")
@@ -795,9 +830,15 @@ def run_file(source: Path, state_dir: Path, output_dir: Path, *, owner: str, job
                         or int(item.get("png_bytes", -1)) != render_path.stat().st_size
                         or item.get("png_sha256") != _sha256(render_path)):
                     raise PipelineError("renderer returned an invalid PNG binding")
+            # Build deterministic CV layout scaffolds before vision extraction (C2 + v3.1 parity)
+            _build_slice_scaffolds(source, rendered, scaf_dir)
+            write_json_atomic(render_manifest, rendered)
+
             slice_manifest = _manifest_for_slice(base_manifest, slice_id, start, end, rendered, slice_dir)
             slice_manifest["source_basename"] = source_basename
             slice_manifest["policy_fingerprint"] = pipeline_policy
+            slice_manifest["md_dir"] = str(md_dir.resolve())
+            slice_manifest["scaffold_dir"] = str(scaf_dir.resolve())
             slice_manifest_path = slice_dir / "native_manifest.json"
             write_json_atomic(slice_manifest_path, slice_manifest)
             png_bytes = sum(int(item.get("png_bytes", 0)) for item in rendered.get("rendered_pages", []))
@@ -812,50 +853,44 @@ def run_file(source: Path, state_dir: Path, output_dir: Path, *, owner: str, job
             _reserve_batch_launch(batch_budget_file, owner)
             session_attempt = _reserve_file_launch(state_dir, source_sha256, slice_id)
             _check_deadline(deadline)
-            if _sha256(agy) != agy_hash:
-                raise PipelineError("agy binary changed during the file lifecycle")
-            log_file = slice_dir / "agy.log"
+            if _sha256(extractor_script) != extractor_hash:
+                raise PipelineError("vertex_gate_vision.py changed during the file lifecycle")
+            log_file = slice_dir / "vision.log"
             log_file.touch(mode=0o600, exist_ok=True)
             os.chmod(log_file, 0o600)
-            prompt_file = slice_dir / "prompt.txt"
-            _write_text_atomic(prompt_file, prompt)
-            agy_command = [str(agy), "-p", "__PDF_SLICE_PROMPT__", "--model",
-                           models[(session_attempt - 1) % len(models)],
-                           "--print-timeout", agy_timeout,
-                           "--log-file", str(log_file), "--sandbox", "--add-dir", str(slice_dir)]
-            if skip_permissions == "1":
-                agy_command.append("--dangerously-skip-permissions")
-            agy_home = _prepare_agy_home(slice_dir)
-            runner_copy = slice_dir / "bounded_vision_runner.py"
-            _copy_atomic(SCRIPT_DIR / "bounded_vision_runner.py", runner_copy)
-            vision_command = ["/usr/bin/python3", str(runner_copy), "--md-dir", str(md_dir),
-                              "--log-file", str(log_file), "--max-files", "64",
-                              "--max-md-bytes", str(SLICE_OUTPUT_BYTES),
-                              "--max-page-bytes", str(PAGE_MARKDOWN_BYTES),
-                              "--max-log-bytes", str(MODEL_LOG_BYTES),
-                              "--state-dir", str(agy_home),
-                              "--max-state-entries", str(AGY_STATE_FILES),
-                              "--max-state-bytes", str(AGY_STATE_BYTES),
-                              "--prompt-file", str(prompt_file), "--", *agy_command]
+            model_arg = models[(session_attempt - 1) % len(models)]
+            vision_command = [
+                sys.executable, str(extractor_script),
+                "--manifest", str(slice_manifest_path),
+                "--md-dir", str(md_dir),
+                "--model", model_arg,
+                "--gate-url", gate_url,
+                "--project", vertex_project,
+                "--overwrite",
+            ]
             user_bus, user_systemd = _user_manager_paths()
             sandbox = vision_sandbox_properties(
-                read_only_paths=(png_dir, runner_copy, prompt_file),
-                read_write_paths=(md_dir, log_file, agy_home),
-                bind_read_only_paths=(agy,),
-                inaccessible_paths=(source, state_dir, output_dir, batch_budget_file, SCRIPT_DIR,
+                read_only_paths=(png_dir, scaf_dir, slice_manifest_path),
+                read_write_paths=(md_dir, log_file),
+                bind_read_only_paths=(SCRIPT_DIR, *_venv_bind_root()),
+                inaccessible_paths=(source, state_dir, output_dir, batch_budget_file,
                                     user_bus, user_systemd),
             ) + (f"LimitFSIZE={AGY_STATE_BYTES}",)
             vision_env = {
-                "HOME": str(agy_home),
-                "XDG_CONFIG_HOME": str(agy_home / ".config"),
-                "XDG_DATA_HOME": str(agy_home / ".local"),
-                "XDG_CACHE_HOME": str(agy_home / ".cache"),
                 "DBUS_SESSION_BUS_ADDRESS": "unix:path=/dev/null",
+                "PDF_VERTEX_GATE_URL": gate_url,
+                "PDF_VERTEX_PROJECT": vertex_project,
+                "PDF_VERTEX_MODEL": model_arg,
             }
             try:
-                _run_stage(vision_command, unit=f"{job_id[:12]}-{start:05d}-vision-{attempt}", owner=owner,
-                           stage="vision", cwd=slice_dir,
-                           env=vision_env, extra=sandbox, evidence_path=evidence_path)
+                v_res = _run_stage(
+                    vision_command, unit=f"{job_id[:12]}-{start:05d}-vision-{attempt}", owner=owner,
+                    stage="vision", cwd=slice_dir,
+                    env=vision_env, extra=sandbox, accepted=(0, 2), evidence_path=evidence_path,
+                )
+                if getattr(v_res, "exit_status", 0) == 2:
+                    # Exit 2 = GateStopError (423 stopped / 429 daily cap / 400 / 403) -> hard halt, NEVER retry!
+                    raise PipelineError("vertex-gate halted conversion (HTTP 423/429/400/403); stopping without retry")
                 _slice_output_check(md_dir, log_file, expected_ids)
             except StageFailure as error:
                 _record_attempt(state_dir, slice_id, attempt, error=str(error))
@@ -890,14 +925,19 @@ def run_file(source: Path, state_dir: Path, output_dir: Path, *, owner: str, job
                 continue
             if report.get("overall_status") not in {"PASS", "PASS_WITH_WARNINGS"}:
                 raise PipelineError(f"slice {slice_id} returned an unknown QA status")
-            _promote_slice(md_dir, canonical, expected_ids, rendered, resume, resume_path,
-                           state_quota=int(base_manifest.get("source_bytes", source.stat().st_size))
-                                       + FAILED_JOB_RECOVERY_BYTES)
+            with resume_lock:
+                _promote_slice(md_dir, canonical, expected_ids, rendered, resume, resume_path,
+                               state_quota=int(base_manifest.get("source_bytes", source.stat().st_size))
+                                           + FAILED_JOB_RECOVERY_BYTES,
+                               canonical_scaffolds=canonical_scaffolds)
             _remove_tree(slice_dir.parent)
             completed = True
             break
         if not completed:
             raise ContentFailure(f"slice {slice_id} exhausted bounded attempts")
+
+    for start in range(1, page_count + 1, pages_per_slice):
+        _process_slice(start)
 
     expected_all = {str(page_id) for page_id in range(page_count)}
     if set(resume["pages"]) != expected_all:
@@ -914,12 +954,18 @@ def run_file(source: Path, state_dir: Path, output_dir: Path, *, owner: str, job
                            "render_dpi": dpi, "slice_size": pages_per_slice,
                            "soft_qa_policy": soft_policy,
                            "rendered_pages": rendered_pages, "md_dir": str(canonical),
+                           "scaffold_dir": str(canonical_scaffolds),
                            "policy_fingerprint": pipeline_policy})
     final_manifest_path = state_dir / "final_manifest.json"
     write_json_atomic(final_manifest_path, final_manifest)
-    _run_stage([sys.executable, str(SCRIPT_DIR / "step3_merge.py"), "--name", output_name,
-                "--md-dir", str(canonical), "--manifest", str(final_manifest_path),
-                "--output-dir", str(output_dir)], unit=f"{job_id[:12]}-merge", owner=owner,
+    merge_cmd = [
+        sys.executable, str(SCRIPT_DIR / "step3_merge.py"), "--name", output_name,
+        "--md-dir", str(canonical), "--manifest", str(final_manifest_path),
+        "--scaffold-dir", str(canonical_scaffolds), "--output-dir", str(output_dir),
+    ]
+    if os.environ.get("PDF_EXPORT_V2") == "1":
+        merge_cmd.append("--export-v2")
+    _run_stage(merge_cmd, unit=f"{job_id[:12]}-merge", owner=owner,
                stage="merge", cwd=state_dir, extra=(f"LimitFSIZE={FINAL_OUTPUT_BYTES}",),
                evidence_path=evidence_path)
     try:
@@ -932,6 +978,7 @@ def run_file(source: Path, state_dir: Path, output_dir: Path, *, owner: str, job
     _remove_tree(runtime_job)
     (state_dir / "source.pdf").unlink(missing_ok=True)
     _remove_tree(canonical)
+    _remove_tree(canonical_scaffolds)
     for path in (state_dir / "final_manifest.json", state_dir / "resume.json",
                  state_dir / "runtime-budget.json", state_dir / "attempt-history.json",
                  evidence_path):

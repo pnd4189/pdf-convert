@@ -133,7 +133,51 @@ def _check_disk(out_dir: Path, required_bytes: int, reserve_bytes: int) -> None:
         )
 
 
+# Safe DPI fallback ladder for dense scans whose PNG encoding exceeds the
+# 32 MiB context budget even though pixel budgets pass. Every value is one the
+# frozen policy already allows ({150, 200, 250, 300}); nothing above the
+# requested DPI is ever used.
+DPI_LADDER = (300, 250, 200, 150)
+
+
+class _EncodedBudgetExceeded(RuntimeError):
+    """A range failed only because encoded PNG bytes crossed the budget."""
+
+
 def render_page_range(
+    source: str | Path,
+    output_dir: str | Path,
+    start_page: int,
+    end_page: int,
+    dpi: int,
+    pixel_budget: int = DEFAULT_PIXEL_BUDGET,
+    slice_pixel_budget: int = DEFAULT_SLICE_PIXEL_BUDGET,
+    encoded_budget: int = DEFAULT_ENCODED_BUDGET,
+    disk_reserve_bytes: int = 0,
+) -> list[dict]:
+    """Render a range, stepping down the DPI ladder when encoding overflows.
+
+    The single-page implementation raises as soon as encoded bytes cross
+    ``encoded_budget``. Dense scanned pages can legitimately exceed that at
+    high DPI while still honoring every pixel budget, so this wrapper retries
+    the whole range at progressively lower policy-approved DPI values until
+    one fits or the ladder is exhausted.
+    """
+    ladder = [value for value in DPI_LADDER if value <= dpi] or [dpi]
+    last_error: Exception | None = None
+    for effective_dpi in ladder:
+        try:
+            return _render_range_once(
+                source, output_dir, start_page, end_page, effective_dpi,
+                pixel_budget, slice_pixel_budget, encoded_budget, disk_reserve_bytes,
+            )
+        except _EncodedBudgetExceeded as error:
+            last_error = error
+            continue
+    raise RenderError(f"DPI ladder exhausted for range {start_page}-{end_page}: {last_error}")
+
+
+def _render_range_once(
     source: str | Path,
     output_dir: str | Path,
     start_page: int,
@@ -185,7 +229,7 @@ def render_page_range(
             file_size = partial_path.stat().st_size
             if encoded_total + file_size > encoded_budget:
                 partial_path.unlink(missing_ok=True)
-                raise RenderError(
+                raise _EncodedBudgetExceeded(
                     f"rendered PNG bytes would exceed {encoded_budget} for range {start_page}-{end_page}"
                 )
             _check_disk(out_dir, file_size, disk_reserve_bytes)

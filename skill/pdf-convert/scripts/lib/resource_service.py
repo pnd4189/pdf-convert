@@ -392,7 +392,12 @@ def _run_started_service(launcher: subprocess.Popen[bytes], unit: str, limits: S
     try:
         launcher.wait(timeout=LAUNCH_HANDOFF_TIMEOUT)
         if launcher.returncode:
-            detail = (launcher.stderr.read() if launcher.stderr else b"").decode(errors="replace")[:300]
+            detail = (launcher.stderr.read() if launcher.stderr else b"").decode(errors="replace")[:500]
+            # DEBUG: log the full argv that was used
+            import os
+            with open("/tmp/systemd-run-debug.log", "a") as df:
+                df.write(f"[{time.strftime('%F %T')}] FAIL launch {unit}: {detail}\n")
+                df.write(f"  argv: {launcher.args}\n")
             raise ResourceBackendError(f"systemd failed to launch {unit}: {detail}")
         return wait_for_service(unit, timeout_sec=limits.runtime_max_sec + 60, limits=limits,
                                 acceptable_exit_codes=acceptable_exit_codes)

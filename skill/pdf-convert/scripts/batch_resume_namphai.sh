@@ -96,6 +96,7 @@ fi
 export PDF_AGGREGATE_MEMORY_MAX="${PDF_AGGREGATE_MEMORY_MAX:-$((12 * 1024 * 1024 * 1024))}"
 export PDF_SOFT_QA_POLICY="${PDF_SOFT_QA_POLICY:-allow-with-warning}"
 export PDF_MODEL="${PDF_MODEL:-gemini-3.1-pro-high}"
+export PDF_PARALLEL_SLICES="${PDF_PARALLEL_SLICES:-1}"
 export PDF_OUTPUT_DIR="$OUTPUT_DIR"
 export PDF_STATE_ROOT="$STATE_ROOT"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
@@ -442,7 +443,13 @@ for fname in "${FILES[@]}"; do
     # Split to stay under SESSION_LAUNCHES_PER_FILE=256 (one agy session per slice).
     n_parts=$(( (pages + MAX_PAGES - 1) / MAX_PAGES ))
     span=$(( (pages + n_parts - 1) / n_parts ))
-    stem="$(printf '%s' "${fname%.pdf}" | sed 's/[^a-zA-Z0-9_-]/_/g' | cut -c1-40)"
+    # Use Python for unicode-safe sanitization (sed breaks multibyte UTF-8)
+    stem="$("$PYTHON" -c "
+import sys, re
+fname = sys.argv[1]
+stem = re.sub(r'[^a-zA-Z0-9_-]', '_', fname[:-4])  # remove .pdf
+print(stem[:40])
+" "${fname%.pdf}")"
     log "   ✂ tách ${pages}p → $n_parts phần (~${span}p)"
     part_ok=1
     for i in $(seq 1 "$n_parts"); do
@@ -461,8 +468,28 @@ for fname in "${FILES[@]}"; do
       # library began exactly here.
       got="$(page_count_of "$part")"
       if [ "$got" -ne "$expected" ]; then
-        log "   ❌ phần $i cắt cụt: ${got}/${expected} trang — dừng cuốn này"
-        rm -f "$part"; part_ok=0; break
+        log "   ⚠ gs cắt cụt phần $i (${got}/${expected}) — thử pypdf fallback"
+        rm -f "$part"
+        if ! "$PYTHON" - "$src" "$part" "$start" "$end" <<'PY' 2>>"$LOG_FILE"; then
+import sys
+from pypdf import PdfReader, PdfWriter
+src, out, first, last = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+reader = PdfReader(src, strict=False)
+writer = PdfWriter()
+for page_idx in range(first - 1, min(last, len(reader.pages))):
+    writer.add_page(reader.pages[page_idx])
+with open(out, "wb") as f:
+    writer.write(f)
+PY
+          log "   ❌ pypdf cũng lỗi ở phần $i — dừng cuốn này"
+          rm -f "$part"; part_ok=0; break
+        fi
+        got="$(page_count_of "$part")"
+        if [ "$got" -ne "$expected" ]; then
+          log "   ❌ phần $i vẫn cụt sau pypdf: ${got}/${expected} trang — dừng cuốn này"
+          rm -f "$part"; part_ok=0; break
+        fi
+        log "   ✓ pypdf fallback thành công phần $i"
       fi
       log "   phần $i/$n_parts: trang $start-$end (${got}p)"
       attempt_file "$part" "$fname part$i/$n_parts" || part_ok=0

@@ -3,7 +3,7 @@
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SUPERVISOR="$REPO_DIR/skill/pdf-vision-parser/scripts/batch_supervisor.py"
+SUPERVISOR="$REPO_DIR/skill/pdf-convert/scripts/batch_supervisor.py"
 PYTHON="${PDF_PYTHON:-$HOME/.claude/skills/.venv/bin/python3}"
 
 if [ ! -x "$PYTHON" ]; then
@@ -19,6 +19,13 @@ usage() {
   echo "Usage: $0 <folder> | --folder <folder> | --file <file.pdf> [--fail-fast] [--dry-run]" >&2
   echo "       $0 prune [--state-root PATH] [--older-than SECONDS] [--max-bytes BYTES] [--dry-run] [--yes]" >&2
   echo "Requires a private XDG_RUNTIME_DIR and a working systemd user manager." >&2
+  echo "Vision stage runs via local vertex-gate (http://127.0.0.1:8795) inside bounded cgroups." >&2
+  exit 2
+}
+
+# M3 fix: require XDG_RUNTIME_DIR uniformly across BOTH prune and conversion modes.
+[ -n "${XDG_RUNTIME_DIR:-}" ] || {
+  echo "pdf-convert: XDG_RUNTIME_DIR is required; refusing shared /tmp fallback" >&2
   exit 2
 }
 
@@ -72,10 +79,6 @@ case "${1:-}" in
     ;;
 esac
 [ -n "$target" ] || usage
-[ -n "${XDG_RUNTIME_DIR:-}" ] || {
-  echo "pdf-convert: XDG_RUNTIME_DIR is required; refusing shared /tmp fallback" >&2
-  exit 2
-}
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -89,15 +92,12 @@ if [ "$mode" = "--folder" ] && [ ! -d "$target" ]; then
   echo "pdf-convert: not a folder: $target" >&2
   exit 2
 fi
-target_extension="${target##*.}"
-target_extension="${target_extension,,}"
-if [ "$mode" = "--file" ] && { [ ! -f "$target" ] || [ "$target_extension" != "pdf" ]; }; then
+# M3 fix: require an actual dot before 'pdf' so an extensionless file named 'pdf' is rejected.
+if [ "$mode" = "--file" ] && { [ ! -f "$target" ] || [[ ! "${target,,}" == *.pdf ]]; }; then
   echo "pdf-convert: not a PDF file: $target" >&2
   exit 2
 fi
 
-# These are short-lived resource-service clients.  `--launch` builds the
-# transient service command; only its `--inside-service` child owns queue/state.
 launcher_args=("$mode" "$target")
 [ -z "$fail_fast" ] || launcher_args+=("$fail_fast")
 [ -z "$dry_run" ] || launcher_args+=("$dry_run")

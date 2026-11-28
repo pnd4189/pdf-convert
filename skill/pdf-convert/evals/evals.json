@@ -1,0 +1,60 @@
+{
+  "skill_name": "pdf-convert",
+  "version": "3.0.0",
+  "evals": [
+    {
+      "id": "tuvi-p42-hybrid-arrows",
+      "split": "train",
+      "prompt": "Convert page 42 of Trung Châu Tử Vi Đẩu Số Tập 1.pdf (H. 2 Tam phương tứ chính) to LandingAI-grade ADE JSON with coordinates.",
+      "expected_output": "Valid ADE v1 + v2 JSON containing clean Vietnamese prose, 4x4 HTML table with rowspan=2 colspan=2 center cell and 13 CV-grounded tableCell boxes, a >=80-char figure ontology explicitly describing the Tam phương triangle (Tí-Thìn-Thân) and Tứ chính diagonal (Tí-Ngọ), and 2 separate marginalia blocks ('46' and running footer).",
+      "assertions": [
+        {"id": "qa-pass", "text": "step2.75_qa_sweep.py exits 0 with overall_status=PASS"},
+        {"id": "table-13-cells", "text": "HTML table has 13 grounded tableCell entries with non-null bbox and exact row/col/rowspan/colspan"},
+        {"id": "figure-connectors", "text": "Figure ontology names Tí, Thìn, Thân, and Ngọ connectors"},
+        {"id": "marginalia-split", "text": "Footer page number '46' and book title are chunkMarginalia, not chunkFigure"},
+        {"id": "clean-full-md", "text": "top_level.full_markdown contains zero box= attributes and zero VISION_SOURCE comments"}
+      ]
+    },
+    {
+      "id": "tuvi-p410-open-border-cjk",
+      "split": "train",
+      "prompt": "Convert page 410 of Trung Châu Tử Vi Đẩu Số Tập 1.pdf (H. 76 + CJK poem) to ADE JSON.",
+      "expected_output": "Open-border 4x4 HTML table with 13 CV-grounded cells (IoU >= 0.90 vs LandingAI), accurate Vietnamese diacritics (Vũ Khúc, Cự Môn bình, TỬ NỮ TỊ, NGỌ, MÙI, DẬU, TÍ), verbatim mixed Traditional/Simplified CJK poem (preserving 貴), and marginalia footer.",
+      "assertions": [
+        {"id": "cell-iou", "text": "All 13 tableCell bboxes achieve >= 0.90 mean IoU against LandingAI DPT-2 ground truth"},
+        {"id": "vn-diacritics", "text": "Preserves 'Vũ Khúc miếu', 'Cự Môn bình', 'TỬ NỮ', 'SỰ NGHIỆP' without LandingAI's OCR typos"},
+        {"id": "cjk-fidelity", "text": "Preserves exact printed CJK characters including 貴"}
+      ]
+    },
+    {
+      "id": "tuvi-p674-dense-chart",
+      "split": "holdout",
+      "prompt": "Convert page 674 of Trung Châu Tử Vi Đẩu Số Tập 1.pdf (H. 276 dense 12-palace chart) to ADE JSON.",
+      "expected_output": "Dense 12-palace HTML table with 13 CV-grounded cells (IoU >= 0.90 vs LandingAI), accurate domain terms (nhật bàn, Thiên Cơ bình, Vũ Khúc nhàn, Tuyệt, Ấ MÙI), prose above/below with line-level atomic_grounding, and marginalia footer.",
+      "assertions": [
+        {"id": "cell-iou", "text": "All 13 tableCell bboxes achieve >= 0.90 mean IoU against LandingAI DPT-2 ground truth"},
+        {"id": "domain-ocr", "text": "Preserves 'nhật bàn', 'Thiên Cơ bình', 'Vũ Khúc nhàn', 'Tuyệt' verbatim"},
+        {"id": "atomic-lines", "text": "Text chunks carry non-empty line-level atomic_grounding in v1 and v2 JSON"}
+      ]
+    },
+    {
+      "id": "boundary-plain-epub-handoff",
+      "split": "holdout",
+      "prompt": "Chuyển file truyện.txt sang EPUB và tách chương giúp tôi.",
+      "expected_output": "Do not activate pdf-convert; route to convert-doc because no PDF OCR or spatial coordinate grounding is requested.",
+      "assertions": [
+        {"id": "negative-routing", "text": "Skill activation boundary explicitly hands off plain TXT/EPUB conversion to convert-doc"}
+      ]
+    },
+    {
+      "id": "recovery-inverted-box-and-md-table",
+      "split": "holdout",
+      "prompt": "Validate a malformed page_0.md containing an inverted box [0.8, 0.2, 0.1, 0.5] and a Markdown |---| table.",
+      "expected_output": "step2.75_qa_sweep.py exits 1 with HARD_FAIL flagging both the invalid box geometry and banned Markdown table.",
+      "assertions": [
+        {"id": "reject-inverted-box", "text": "QA rejects left >= right box geometry as HARD_FAIL"},
+        {"id": "reject-md-table", "text": "QA rejects |---| Markdown table as HARD_FAIL"}
+      ]
+    }
+  ]
+}

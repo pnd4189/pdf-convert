@@ -7,12 +7,12 @@
 # or any API-key path from here.
 set -euo pipefail
 
-SOURCE_SCRIPT_DIR="${PDF_CONVERT_SOURCE_SCRIPT_DIR:-/home/dung/ANTIGRAVITY/.agent/skills/pdf-vision-parser/scripts}"
+SOURCE_SCRIPT_DIR="${PDF_CONVERT_SOURCE_SCRIPT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 if [[ ! -d "$SOURCE_SCRIPT_DIR" ]]; then
-    SOURCE_SCRIPT_DIR="/home/dung/VIBE_CODING/skill/pdf-vision-parser/scripts"
+    SOURCE_SCRIPT_DIR="/home/dung/VIBE_CODING/1. OTHERS/pdf-convert/skill/pdf-convert/scripts"
 fi
 if [[ ! -d "$SOURCE_SCRIPT_DIR" ]]; then
-    echo "ERROR: pdf-vision-parser scripts not found. Set PDF_CONVERT_SOURCE_SCRIPT_DIR." >&2
+    echo "ERROR: pdf-convert scripts not found. Set PDF_CONVERT_SOURCE_SCRIPT_DIR." >&2
     exit 1
 fi
 

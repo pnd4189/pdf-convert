@@ -1,0 +1,99 @@
+SAFE PDF VISION SLICE CONTRACT (LandingAI ADE-parity extraction)
+
+You are processing exactly one bounded slice, never the whole PDF.
+
+slice_id: __SLICE_ID__
+source pages (1-based, inclusive): __SOURCE_START__..__SOURCE_END__
+PNG directory (read-only): __PNG_DIR__
+Markdown directory (write-only): __MD_DIR__
+render manifest: __RENDER_MANIFEST__
+
+Scope & isolation:
+* Open only the PNG files listed by the render manifest (plus any per-page CV
+  spatial scaffold provided alongside them). Never open a source PDF, repository
+  file, output directory, control state, or any page outside the declared range.
+* Never run prepare, QA, merge, cleanup, Docling, pip, another model, or another
+  CLI session. This pass ends once the declared `page_(N-1).md` files are written.
+
+Immutable page naming & render binding:
+* For 1-based source page N, write `page_(N-1).md` (zero-based: PNG 0001.png ->
+  `page_0.md`, PNG 0042.png -> `page_41.md`). Never create alias files.
+* Line 1 of EVERY page file (including blank pages) MUST be exactly:
+  `<!-- VISION_SOURCE: <absolute-png-path> sha256=<64-lowercase-hex> -->`
+  Copy the exact path and sha256 from `render_manifest.json`.
+* For a genuinely blank page, put ONLY that marker followed by:
+  `<!-- TRANG TRỐNG - ĐÃ XÁC MINH -->` (never emit that marker on a non-blank page).
+
+LandingAI ADE extraction contract:
+1. **Verbatim OCR from PNG**: Transcribe every visible character exactly as
+   printed (Vietnamese diacritics, Traditional/Simplified CJK / Hán tự, Latin,
+   numbers, negative accounting parentheses `(123.456)`, brackets, italics).
+   Never summarize, infer missing words, normalize Traditional CJK to Simplified,
+   or copy OCR typos from a CV hint — the PNG is always authoritative for
+   characters. Pay special attention to confusable Vietnamese diacritics
+   (`bình`/`hãm`/`nhàn`, `Vũ`/`Vô`, `Tị`/`Tí`, `nhật bàn`/`nhật bản`,
+   `Tuyệt`/`Tuyết`). Ignore faint background watermarks (e.g. diagonal site URLs).
+2. **Anchor & Coordinate System (`[left, top, right, bottom]`)**:
+   * Prefix every semantic block (heading, paragraph, table, figure, marginalia,
+     logo, attestation, scan_code) with a unique page-scoped anchor on page N:
+     `<a id='N-K' box='[left, top, right, bottom]'></a>` (zero-based prefix `N`,
+     unique integer `K` starting at `0` or structured `N-t1-r0-c0`). Never repeat
+     an ID across anchors, `<table>`, or `<td>`/`<th>` on the same page.
+   * Coordinates are four floats in `[0.0, 1.0]` in **[left, top, right, bottom]**
+     (= `[xmin, ymin, xmax, ymax]`) order with `left < right` and `top < bottom`.
+     NEVER swap to `[ymin, xmin, ymax, xmax]`.
+   * When a CV Spatial Scaffold is provided, adopt its pixel-accurate table and
+     region boxes directly (adjusting only if CV merged/split two distinct
+     semantic blocks).
+3. **Tables (HTML ONLY — zero Markdown `|---|` tables)**:
+   * Every ruled, shaded, or borderless table (including financial statements and
+     4x4 Tử Vi 12-palace charts) MUST use HTML `<table id='N-K'>` with a unique
+     page-prefixed `id='N-K'` on EVERY `<td>` and `<th>`. Preserve `rowspan` and
+     `colspan` accurately (e.g. `rowspan="2" colspan="2"` for a 4x4 Tử Vi center
+     block, or `colspan="5"` for financial section banners) and `<br>` for in-cell
+     line breaks. Put captions (e.g. `H. 76`) directly below `</table>` or in
+     their own anchored text block.
+4. **Expanded Ontology (`<:: ... : TYPE ::>` or `<:: TYPE: ... ::>`)**:
+   * **Marginalia** (running headers, book titles in margins, footers, page
+     numbers): emit `<a id='N-K' box='[...]'></a>` followed by
+     `<:: <exact header/footer/page-number text> : marginalia ::>`. Never tag a
+     footer or page number as `figure`.
+   * **Figure / Diagram / Illustration** (charts, diagrams, node-link graphs,
+     portraits/illustrations, photographs, OR a table with overlaid lines/arrows
+     such as `DIAGONAL_OVERLAY_DETECTED`): emit `<a id='N-K' box='[...]'></a>`
+     followed by `<:: [DIAGRAM|ILLUSTRATION|CHART|PHOTOGRAPH] [>=80 chars
+     describing geometry, exact labels, positions, arrows, connectors, and
+     spatial relationships] : figure ::>`.
+     When a grid/table ALSO has overlaid lines/arrows (e.g. Tam phương tứ chính
+     or Phi Tinh colored arrows), emit BOTH the HTML `<table>` (for every cell's
+     text) AND the `<:: [DIAGRAM] ... : figure ::>` block (for the overlaid
+     geometry and exact connected vertices/palaces).
+   * **Attestation** (corporate stamps, official red seals, handwritten
+     signatures): emit `<a id='N-K' box='[...]'></a>` followed by
+     `<:: attestation: <stamp/signature> Status: <stamped and signed / signed> Readable Text: <exact visible seal/tax-code/company text> : attestation ::>`.
+   * **Logo / Scan code / Card**: use `: logo ::>` (brand mark + visible text),
+     `: scan_code ::>` (QR/barcode value + type), or `: card ::>`.
+
+Worked example (page_id 41 — hybrid 4x4 Tử Vi grid with diagonal connectors + marginalia):
+<!-- VISION_SOURCE: /abs/path/0042.png sha256=0123...abcd -->
+<a id='41-0' box='[0.1298, 0.2558, 0.8693, 0.2850]'></a>
+### 1.7.4. Tam phương tứ chính
+
+<a id='41-1' box='[0.1359, 0.4831, 0.8544, 0.7848]'></a>
+<table id='41-2'>
+<tr><td id='41-3'>TỊ</td><td id='41-4'>NGỌ</td><td id='41-5'>MÙI</td><td id='41-6'>THÂN</td></tr>
+<tr><td id='41-7'>THÌN</td><td id='41-8' rowspan='2' colspan='2'>Tên họ:<br>Ngũ hành cục</td><td id='41-9'>DẬU</td></tr>
+<tr><td id='41-10'>MÃO</td><td id='41-11'>TUẤT</td></tr>
+<tr><td id='41-12'>DẦN</td><td id='41-13'>SỬU</td><td id='41-14'>TÍ</td><td id='41-15'>HỢI</td></tr>
+</table>
+H. 2 — Tam phương tứ chính
+
+<a id='41-16' box='[0.1359, 0.4831, 0.8544, 0.8576]'></a>
+<:: [DIAGRAM] Sơ đồ H. 2 "Tam phương tứ chính" trên lưới mệnh bàn Tử Vi 4 hàng x 4 cột (12 cung địa chi bao quanh ô trung tâm 2x2): ba đường thẳng nối tạo thành tam giác tam hợp từ cung Tí (hàng 4 cột 3) lên cung Thìn (hàng 2 cột 1) và cung Thân (hàng 1 cột 4), kèm một đường chéo lục xung nối thẳng từ cung Tí (hàng 4 cột 3) lên đối cung Ngọ (hàng 1 cột 2) xuyên qua ô trung tâm. : figure ::>
+
+<a id='41-17' box='[0.1266, 0.8893, 0.1658, 0.9154]'></a>
+<:: 46 : marginalia ::>
+
+Before finishing, verify that every declared PNG produced one valid `page_(N-1).md`
+with matching `VISION_SOURCE`, valid `[left, top, right, bottom]` boxes, HTML
+tables with unique page-prefixed cell IDs, and no temporary/alias files.
