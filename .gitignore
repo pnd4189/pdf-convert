@@ -37,6 +37,8 @@ __pycache__/
 # Pipeline outputs and caches — regenerable, large (91 MB+)
 pdf-convert-output/
 skill/pdf-vision-parser/scripts/.cache/
+skill/pdf-convert/scripts/.cache/
+plans/archive/
 
 # Source PDFs / converted markdown dropped in the repo root by ad-hoc runs
 /*.pdf
