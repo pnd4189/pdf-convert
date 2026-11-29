@@ -62,7 +62,7 @@ fi
 if [[ -x "$VENV_PYTHON" ]]; then
     missing="$("$VENV_PYTHON" -c '
 import importlib
-mods = ["fitz", "cv2", "numpy", "PIL", "rapidocr_onnxruntime"]
+mods = ["fitz", "pypdf", "cv2", "numpy", "PIL", "rapidocr_onnxruntime"]
 bad = []
 for m in mods:
     try:
@@ -75,10 +75,10 @@ print(" ".join(bad))
         echo "[install] WARNING: missing Python modules in $VENV_PYTHON: $missing" >&2
         echo "[install] Run: $VENV_PYTHON -m pip install -r \"$CANONICAL_SKILL/scripts/requirements.txt\"" >&2
     else
-        echo "[install] venv ok:    $VENV_PYTHON (fitz, cv2, numpy, PIL, rapidocr_onnxruntime)"
+        echo "[install] venv ok:    $VENV_PYTHON (fitz, pypdf, cv2, numpy, PIL, rapidocr_onnxruntime)"
     fi
 else
     echo "[install] WARNING: Python venv not found at $VENV_PYTHON" >&2
 fi
 
-echo "[install] done — invoke /pdf-convert in agy or run scripts/prepare_slice_job.py"
+echo "[install] done — invoke /pdf-convert in agy or run ./run-folder.sh status"

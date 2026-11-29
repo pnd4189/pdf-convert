@@ -43,7 +43,7 @@ MAX_MANIFEST_BYTES = 8 * 1024 * 1024
 COVERAGE_FLOOR = 0.95
 
 _DOC_NUMBER_RE = re.compile(r"^(\d{3})(?!\d)")
-_OUTPUT_SUFFIXES = (".provenance.json", ".quality.json")
+_OUTPUT_SUFFIXES = (".provenance.json", ".quality.json", ".ade_v2.json")
 
 
 class ManifestError(ValueError):

@@ -3,165 +3,146 @@ name: pdf-convert
 description: >-
   Convert PDFs (especially scanned books, complex tables, diagrams, and Vietnamese/CJK layouts)
   to LandingAI-grade Visually Grounded Markdown and ADE JSON with normalized block, table-cell,
-  and line-level bounding boxes. Use when OCR-ing or extracting structured JSON with spatial
-  coordinates from PDFs, or validating/merging ADE page outputs. Not for plain TXT/DOCX/EPUB
-  format conversion without coordinate grounding (use convert-doc) or editing Office files (use officecli).
+  and line-level bounding boxes using Antigravity's native Google AI Pro/Ultra quota pool.
+  Use when OCR-ing a PDF, converting a large 800+ page book or 50-100 book folder with dynamic
+  model routing, or checking/resuming a pdf-convert batch. Not for plain TXT/DOCX/EPUB format
+  conversion without coordinate grounding (use convert-doc) or editing Office files (use officecli).
 when_to_use: >-
-  Use when the user asks to OCR a PDF, convert a PDF to visually grounded Markdown or LandingAI-style
-  ADE JSON with bounding boxes, extract complex tables/horoscope grids/diagrams with coordinates,
-  or troubleshoot an existing pdf-convert pipeline output.
+  Use when the user asks to OCR a PDF, convert a large PDF or whole folder of PDF books to
+  visually grounded Markdown or LandingAI-style ADE JSON with bounding boxes, extract complex
+  tables/horoscope grids/diagrams with coordinates, or check/resume a pdf-convert batch.
 compatibility: >-
-  Linux (x86_64/arm64). Requires Python 3.10+ venv ($HOME/.claude/skills/.venv/bin/python3)
-  with scripts/requirements.txt installed (PyMuPDF, OpenCV, RapidOCR, Pillow). Optional
-  systemd user manager with cgroup v2 for bounded batch supervision.
+  Linux (x86_64/arm64) inside interactive Antigravity (`agy`). Requires Python 3.10+ venv
+  ($HOME/.claude/skills/.venv/bin/python3) with scripts/requirements.txt installed (PyMuPDF,
+  OpenCV, RapidOCR, Pillow, pypdf). Zero external API keys or Vertex AI calls.
 metadata:
-  version: "3.1.0"
+  version: "4.0.0"
 ---
 
-# PDF Convert — LandingAI-Parity ADE Pipeline
+# PDF Convert v4.0 — Agy-Native Dynamic Routing & O(1) ADE Pipeline
 
-Convert PDF documents into verbatim, visually grounded Markdown and structured ADE JSON
-(LandingAI Gen1 v1-compatible plus optional Gen2 `dpt-3` OpenAPI v1.1.0 hierarchical `structure`
-export). This skill pairs deterministic computer-vision layout/grid detection (ruled and
-borderless/shaded tables, BGR/HSV watermark & colored-overlay filtering, hybrid digital+image
-OCR, and line boxes) with bounded frontier vision transcription so complex Vietnamese, CJK,
-financial statements, multi-column pages, and diagram-overlaid grids match or exceed LandingAI.
+Convert single PDFs, massive 800+ page books, or entire folders of 50–100 PDFs into verbatim,
+visually grounded Markdown and structured ADE JSON (LandingAI Gen1 v1-compatible plus optional
+Gen2 `dpt-3` OpenAPI v1.1.0 hierarchical `structure` export). Runs **100% inside interactive
+`agy` on your Google AI Pro / AI Ultra quota pool** — zero external APIs, zero Vertex AI, zero
+hardcoded model IDs, and `O(1)` temporary RAM/disk hygiene.
 
 ## Activation boundary
 
 - **Owns:** Scanned, hybrid, or digital complex-layout PDF extraction to grounded Markdown +
   ADE JSON (normalized `[left, top, right, bottom]` coordinates on blocks, every HTML table
   cell, and text lines), visual ontology (`figure`, `marginalia`, `attestation`, `logo`,
-  `scan_code`, `card`), per-slice and full-document QA validation (up to 1,024 pages), and
-  single-pass atomic JSON merging.
+  `scan_code`, `card`), per-page OpenCV complexity routing, lossless auto-splitting & streaming
+  stitching for large books, and resumable multi-book folder batches inside `agy`.
 - **Hand off:**
-  - Plain TXT/DOCX/EPUB/MD format conversion or chapter splitting without spatial grounding → `convert-doc`.
+  - Plain TXT/DOCX/EPUB/MD conversion or chapter splitting without spatial grounding → `convert-doc`.
   - Editing or creating `.docx`, `.xlsx`, `.pptx` files → `officecli` / `officecli-docx`.
   - Text-only EPUB/DOCX with embedded figures → legacy route (`scripts/step1_docling_parse.py` + `scripts/step1_7_epub_route.py`).
 
-## Outcome
+## Unified Flags
 
-For each target PDF, produce in `PDF_OUTPUT_DIR` (default `<cwd>/pdf-convert-output`):
-1. `<name>.json` — single-pass, atomic, stream-validated ADE JSON with clean
-   `top_level.full_markdown`, `split_level`, `chunk_level`, and `grounding`/`grounding_map`
-   (real `box`/`bbox` + cell `position: {row, col, rowspan, colspan, chunk_id}` + line
-   `atomic_grounding`).
-2. `<name>.provenance.json` — commit marker with `pipeline_version`, `model_set`, `render_dpi`,
-   `slice_size`, `soft_qa_policy`, `policy_fingerprint`, and SHA-256 hashes.
-3. `<name>.ade_v2.json` *(optional, with `--export-v2`)* — LandingAI ADE Gen2 (`dpt-3` OpenAPI
-   v1.1.0) hierarchical `structure` (`document → page → block → table_cell`) with exact `range`
-   offsets, typed `<figure type="DIAGRAM|ILLUSTRATION|CHART|PHOTOGRAPH">`, and `scan_code`.
+Accept all requests under one `/pdf-convert` surface:
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--file <pdf>` (or positional path) | — | Convert one PDF (auto-splits & stitches if `> --max-pages-per-part`) |
+| `--folder <dir>` | — | Convert every PDF in a folder sequentially (isolates corrupt PDFs) |
+| `--output <dir>` | `<target>/pdf-convert-output` | Destination directory for unified `<book>.json` (+ sidecars) |
+| `--state-root <dir>` | `~/.local/state/pdf-convert-agy` | Private durable checkpoint dir (must NOT overlap `--output` or `brain/`) |
+| `--recursive` / `--order size-asc\|name` | `false` / `size-asc` | Recurse subfolders; smallest-first finishes quick books early |
+| `--max-pages-per-part N` | `200` | Lossless split threshold for huge books (stitched back into 1 JSON) |
+| `--max-pages N` / `--max-books N` | `0` (all) | Session cap to preserve `agy` quota for other work; re-run to resume |
+| `--all-neon` (`--heavy-only`) | `false` | Force `heavy_vision` on every page (skip `fast_vision` routing) |
+| `--export-v2` | `false` | Also emit LandingAI Gen2 OpenAPI v1.1.0 `<book>.ade_v2.json` |
+| `--dry-run` / `--status` / `--retry-failed` | — | Preview plan (0 quota), print live `HEALTH:` & temp MB, or retry failed PDFs |
+| `--no-swarm` | `false` | Use `run_workflow` (`agy_pdf_workflow.py`) instead of exact-effort micro-workers |
 
 ## Authority and safety boundaries
 
-- **Never process a multi-page PDF inline in one chat turn.** Slice into `1–4` pages per
-  worker and isolate each slice in a fresh context (`run_workflow` `pipeline()` or `invoke_subagent`)
-  using its dedicated `slices/<slice_id>/render_manifest.json` and `slices/<slice_id>/prompt.txt`.
-- **Never shell out to `agy -p`, `agy.real -p`, or `gemini -p`.** Headless `agy` invocation is
-  permanently removed and forbidden by the owner's 2026-11-17 Antigravity ToS policy.
-- **Never call `aiplatform.googleapis.com` directly or read Google OAuth files.** Every
-  headless Gemini extraction (`vertex_gate_vision.py` and `run-folder.sh`) routes solely
-  through `http://127.0.0.1:8795` (`X-Gate-Tool: pdf-convert`), runs strictly sequentially (no
-  parallel thread pools), and halts without retry on HTTP `423`, `429`, `400`, or `403`.
-- **Never write API keys or tokens to disk, logs, or outputs.** Keep any user-supplied
-  LandingAI benchmark key strictly in transient process memory.
-- **Fail closed on safety caps.** Do not weaken pixel (`20M/page`, `40M/slice`), PNG
-  (`32 MiB/slice`), page-count (`1,024`), or disk (`5 GiB` reserve) limits to force a run through.
+- **100% interactive `agy` quota pool only:** Never call Vertex AI, Gemini external APIs,
+  LandingAI APIs, or read Google OAuth/key files during conversion. Never shell out to
+  headless `agy -p` / `gemini -p` (blocked by `~/.local/bin/agy`).
+- **Dynamic live model discovery (zero hardcoded model IDs):** Always discover available `agy`
+  models and live `quota_remaining` at session start via `swarm(action="models", all=True)`
+  (explicitly authorized by this skill) and resolve roles through `scripts/lib/model_selector.py`.
+- **Empirically verified effort defaults (2026-11-29 5-page benchmark):**
+  - `heavy_vision` (tables, diagrams, logos/stamps, smudged/2-column scans, QA retries):
+    **`medium`** effort (currently resolves to `Gemini 4 Neon (Medium)` — matches `High` accuracy
+    at 2.85× speed, avoiding `High`/`XHigh` quota burn).
+  - `fast_vision` (clean single-column text): **`low`** effort (currently resolves to
+    `Gemini 4 Hydrogen (Low)` — 17.7s/page, 2.6× faster than `Neon Medium`).
+- **Strict `O(1)` RAM & disk hygiene:** Never render a whole book of PNGs up front. Render and
+  hold at most **one slice (`1–4` pages)** under `<state-root>/active-slice/`; `commit-slice`
+  deletes slice PNGs immediately after QA promotion, deletes part intermediates upon part merge,
+  and deletes split/staged files immediately once the final unified `<book>.json` is verified.
+- **Never write workspace files inside `brain/`:** Always keep `--state-root` under
+  `~/.local/state/pdf-convert-agy` (or a private non-`brain/` directory) so workers have clean
+  read/write access.
 
 ## Workflow
 
-Use the Python venv `$HOME/.claude/skills/.venv/bin/python3` (see `scripts/requirements.txt`).
-Resolve `<skill-dir>` to this skill directory.
+Use `$HOME/.claude/skills/.venv/bin/python3` when present (`scripts/requirements.txt`), otherwise
+fall back to `python3` (e.g. portable or Gemini Web Task sandboxes). Resolve `<skill-dir>` to this
+skill directory.
 
-### Route A — Interactive Native Vision (default inside an interactive session)
-
-1. **Prepare bounded slices + CV spatial scaffolds (deterministic, zero LLM cost):**
+1. **Handle `--status` or `--dry-run` immediately (0 quota):**
    ```bash
-   $HOME/.claude/skills/.venv/bin/python3 <skill-dir>/scripts/prepare_slice_job.py \
-     --file "/abs/path/document.pdf" \
-     --work-dir "/abs/private/workdir" \
-     [--pages "42,410,674"] [--dpi 300] [--slice-size 2] [--clean]
+   $HOME/.claude/skills/.venv/bin/python3 <skill-dir>/scripts/agy_batch_cli.py status \
+     --state-root "<state-root>"
+   # or
+   $HOME/.claude/skills/.venv/bin/python3 <skill-dir>/scripts/agy_batch_cli.py plan \
+     (--folder "<dir>" | --file "<pdf>") --output-dir "<out>" --state-root "<state-root>" --dry-run
    ```
-   This renders bounded PNGs via `scripts/step1.5_render_pages.py` (enforcing slice-wide pixel
-   and PNG-byte caps across contiguous or sparse `--pages`), emits per-slice isolated
-   `slices/<slice_id>/render_manifest.json` + `slices/<slice_id>/prompt.txt`, and runs
-   `scripts/lib/cv_grounding.py` (ruled + borderless/shaded tables, BGR/HSV watermark & colored
-   arrow separation, hybrid PDF image OCR, over-inked scan line recovery, 2-column reading order).
-2. **Extract each slice in a fresh bounded context:**
-   - For a single slice (`1–4` pages), delegate via `invoke_subagent` (or use `run_workflow`
-     with `pipeline()` across slices for larger documents so every slice gets a fresh agent).
-   - Give the slice worker ONLY: its `slices/<slice_id>/prompt.txt`, its
-     `slices/<slice_id>/render_manifest.json`, and its declared PNG paths.
-   - The worker views each PNG directly, adopts the CV scaffold's exact `[left, top, right, bottom]`
-     boxes, transcribes text verbatim (preserving Vietnamese diacritics, CJK, negative accounting
-     parentheses, and stamps/logos), writes HTML `<table id='N-K'>` with unique page-prefixed
-     cell IDs, and saves `page_(N-1).md`.
-3. **Run deterministic QA sweep (per-slice OR full document up to 1,024 pages):**
-   ```bash
-   # Per-slice QA during extraction:
-   $HOME/.claude/skills/.venv/bin/python3 <skill-dir>/scripts/step2.75_qa_sweep.py \
-     --md-dir "<work-dir>/md" --manifest "<work-dir>/native_manifest.json" \
-     --slice-id "<slice-id>" --report "<work-dir>/qa_<slice-id>.json" --soft-policy reject
-
-   # Full-document QA before merge:
-   $HOME/.claude/skills/.venv/bin/python3 <skill-dir>/scripts/step2.75_qa_sweep.py \
-     --md-dir "<work-dir>/md" --manifest "<work-dir>/native_manifest.json" \
-     --report "<work-dir>/qa_report.json" --soft-policy reject
-   ```
-   Exit `0` = PASS. Exit `1` = HARD failure (missing `VISION_SOURCE` sha256, inverted/out-of-range
-   box, Markdown `|---|` table, missing/duplicate/wrong-page `<table id>`/`<td id>`): delete and
-   retry only the failed slice (max 3 attempts). Exit `2` = SOFT issue only (e.g. missing figure
-   ontology or large unannotated graphic blob): repair or opt into `--soft-policy allow-with-warning`.
-4. **Merge in a single pass with CV cell/line binding and atomic commit:**
-   ```bash
-   $HOME/.claude/skills/.venv/bin/python3 <skill-dir>/scripts/step3_merge.py \
-     --name "<output-stem>" --md-dir "<work-dir>/md" \
-     --manifest "<work-dir>/native_manifest.json" \
-     --scaffold-dir "<work-dir>/scaffolds" \
-     --output-dir "<output-dir>" [--export-v2]
-   ```
-
-### Route B — Headless Gated Batch (outside interactive sessions & `run-folder.sh`)
-
-For unattended CLI extraction without an interactive session:
-- Single PDF: run `prepare_slice_job.py`, then `vertex_gate_vision.py --manifest <manifest>`
-  (filters Gemini thinking parts, verifies `finishReason == STOP`, compresses >14 MiB PNGs for
-  Vertex inline limits, and stops cleanly with exit `2` on HTTP `423`/`429`/`400`/`403`), then
-  run Steps 3 and 4 above.
-- Folder / systemd cgroup batch: run `run-folder.sh --folder <dir>` or `--file <doc.pdf>`. The
-  supervisor runs prepare → render + CV scaffold → `vertex_gate_vision.py` (sequential inside
-  cgroup sandbox) → QA → merge atomically. Consult `references/safety-and-batch.md` first.
-
-## Constraints and known failure modes
-
-- **Axis swap:** Vision models sometimes emit `[ymin, xmin, ymax, xmax]`. Verify against the CV
-  scaffold; QA and Merge share one strict parser (`lib/ade_grounding.py`) rejecting inverted or
-  degenerate boxes.
-- **Borderless & shaded tables (financial statements):** CV detects multi-column borderless
-  tables via pixel-exact vertical ink gutters (`grid_type: "borderless"`) and aligns wrapped
-  HTML rows monotonically to text lines during merge.
-- **Watermarks & colored overlays:** BGR/HSV filtering strips faint gray watermarks from visual
-  blobs and isolates colored arrows (e.g. Phi Tinh) from the neutral table grid while flagging
-  `DIAGONAL_OVERLAY_DETECTED` so both HTML `<table>` and `<:: [DIAGRAM] ... : figure ::>` emit.
-- **Hybrid digital+image PDFs & over-inked scans:** Large un-OCRed embedded images (>= 15% page
-  area) are automatically OCRed and merged with native text; severely smudged scans fall back to
-  ink-projection line boxes.
+2. **Initialize / refresh durable batch plan (0 quota):**
+   Run `agy_batch_cli.py plan` (without `--dry-run`, forwarding `--max-pages-per-part`,
+   `--order`, `--recursive`, `--export-v2`, `--all-neon`, `--retry-failed`). Corrupt/unreadable
+   PDFs are isolated automatically; already-verified books (`>= 95%` coverage) are skipped.
+3. **Discover live `agy` models & quotas (unless `--no-swarm`):**
+   - Call `swarm(action="models", all=True)` and save the JSON response to `<state-root>/live_models.json`.
+   - Run `scripts/lib/model_selector.py --catalog-json "<state-root>/live_models.json" [--heavy-only]`
+     to dynamically resolve `heavy_vision.slug` (e.g. `gemini-4-neon-medium`) and `fast_vision.slug`
+     (e.g. `gemini-4-hydrogen-low`). If `quota_status == "exhausted"` (exit `75`), stop cleanly
+     and show `quota_resets` + the exact resume command.
+4. **Process homogeneous slices sequentially with `O(1)` cleanup:**
+   - **Default Engine (Recycled Micro-Workers — exact discovered model + effort):**
+     Loop until `next-slice` returns `status: "done"` or `"limit_reached"`:
+     a. Call `agy_batch_cli.py next-slice --state-root "<state-root>" [--max-pages N] [--max-books N] --pages-done-this-run K --books-done-this-run B`.
+        It renders ONLY `1–4` homogeneous pages (`150 DPI` for clean `pdf_native` prose, `250 DPI`
+        for scans/tables), runs `cv_grounding.py` + `lib/page_router.py`, and outputs `role`,
+        `prompt_path`, `render_manifest`, `png_paths`, and `md_dir`.
+     b. Assign the slice to a pinned short-lived worker (`heavy-ocr` pinned to `heavy_vision.slug`
+        or `fast-ocr` pinned to `fast_vision.slug`). **Recycle (`kill` and re-`add`) each worker
+        every 10 slices or after every completed part/book** so conversation context and board
+        overhead never grow unbounded!
+     c. Run `agy_batch_cli.py commit-slice --state-root "<state-root>" --slice-dir "<slice_dir>" --model-used "<slug>"`.
+        It runs `step2.75_qa_sweep.py`, salvages valid pages, escalates any QA-failed `fast_vision`
+        page to `heavy_vision`, **deletes `active-slice/` PNGs immediately**, merges completed
+        parts (`step3_merge.py`), stream-stitches completed multi-part books (`part_stitcher.py`),
+        and **deletes split/part/stage temps immediately (`temp_bytes == 0`)**.
+     d. When the batch ends or pauses on quota/limit, `kill` any active OCR workers and run
+        `agy_batch_cli.py status --state-root "<state-root>"`.
+   - **Lightweight `--no-swarm` Engine (`run_workflow`):**
+     Remind the user to set `/effort medium` if currently on `XHigh`, then invoke
+     `run_workflow(ScriptPath="<skill-dir>/scripts/agy_pdf_workflow.py", Args={"state_root": ..., "max_pages": ..., "max_books": ..., "all_neon": ...})`.
+     Every slice runs in a single-use disposable `await agent(...)`.
+   - **Standalone / Gemini Web Task Fallback (when `swarm` and `run_workflow` are unavailable):**
+     Skip step 3 and process slices directly with your active vision model in the same loop:
+     call `agy_batch_cli.py next-slice` (using `python3`), inspect the 1–4 rendered PNGs and
+     `prompt.txt` directly, write each `page_<page_id>.md` per `scripts/ade_prompt_vision.txt`,
+     and run `agy_batch_cli.py commit-slice` (pure stdlib QA/merge/stitch + immediate PNG wipe).
 
 ## Routing
 
-- Read `references/ade-contract.md` when designing or auditing ADE chunk types, HTML table
-  cell grounding, Vietnamese/CJK fidelity rules, or LandingAI Gen1/Gen2 OpenAPI schema mapping.
-- Read `references/safety-and-batch.md` when handling PDFs > 200 MB or > 250 pages, configuring
-  systemd/cgroup caps, operating `vertex-gate`, or resuming/pruning failed checkpoints.
+- Read `references/ade-contract.md` when auditing ADE chunk types, HTML table cell grounding,
+  Vietnamese/CJK fidelity rules, or LandingAI Gen1/Gen2 OpenAPI schema mapping.
+- Read `references/safety-and-batch.md` for `agy` quota-pool hygiene, dynamic model resolution
+  details, `O(1)` temp cleanup guarantees, FUSE staging, and resuming multi-day batches.
 
 ## Done when
 
-1. Every target page has a `VISION_SOURCE`-verified `page_(N-1).md` passing
-   `scripts/step2.75_qa_sweep.py` (`PASS`, or `PASS_WITH_WARNINGS` only if explicitly allowed).
-2. `scripts/step3_merge.py` exits `0`, passes `validate_json_stream` with zero `VISION_SOURCE`
-   leakage, and atomically commits `<name>.json`, `<name>.provenance.json` (with zero `null`
-   policy fields), and `<name>.ade_v2.json` when `--export-v2` is set.
-3. Every HTML table and `<td>`/`<th>` cell carries non-null `bbox`/`box` and `position`
-   coordinates in `grounding`.
-4. Completion report cites exact output paths, page/chunk/cell counts, QA status, and any
-   remaining gaps honestly.
+1. Every readable target book covers `>= 95%` of source pages with `VISION_SOURCE`-checked pages
+   passing `step2.75_qa_sweep.py` and zero `VISION_SOURCE` leakage in `<book>.json`.
+2. Final `<book>.json` + `<book>.provenance.json` (+ `<book>.ade_v2.json` when `--export-v2`)
+   pass syntax & cell-bbox validation.
+3. `agy_batch_cli.py status` reports `temp_bytes == 0` (`0.00 MB` leftover temp files) and
+   `HEALTH: DONE` (or explicitly lists isolated corrupt PDFs / `PAUSED_LIMIT` resume command).

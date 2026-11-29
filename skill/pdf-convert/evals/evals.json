@@ -1,6 +1,6 @@
 {
   "skill_name": "pdf-convert",
-  "version": "3.0.0",
+  "version": "4.0.0",
   "evals": [
     {
       "id": "tuvi-p42-hybrid-arrows",
@@ -35,6 +35,27 @@
         {"id": "cell-iou", "text": "All 13 tableCell bboxes achieve >= 0.90 mean IoU against LandingAI DPT-2 ground truth"},
         {"id": "domain-ocr", "text": "Preserves 'nhật bàn', 'Thiên Cơ bình', 'Vũ Khúc nhàn', 'Tuyệt' verbatim"},
         {"id": "atomic-lines", "text": "Text chunks carry non-empty line-level atomic_grounding in v1 and v2 JSON"}
+      ]
+    },
+    {
+      "id": "folder-batch-dynamic-routing-and-zero-temp",
+      "split": "train",
+      "prompt": "/pdf-convert --folder /path/to/50-books --output /path/to/json --max-pages 100 --export-v2",
+      "expected_output": "Discovers live agy models via swarm(action='models', all=True) + lib/model_selector.py (no hardcoded model IDs, zero Vertex/external APIs), plans all PDFs while isolating corrupt ones, routes clean text pages to fast_vision (Hydrogen Low) and complex table/diagram/scan pages to heavy_vision (Neon Medium) in homogeneous slices via agy_batch_cli.py, deletes slice PNGs and split intermediates immediately after verification (temp_bytes == 0), and pauses cleanly at --max-pages 100 with exact resume command.",
+      "assertions": [
+        {"id": "zero-external-api", "text": "Makes zero calls to vertex-gate, aiplatform.googleapis.com, or headless agy -p"},
+        {"id": "dynamic-discovery", "text": "Uses live model catalog + lib/model_selector.py rather than hardcoded model slugs"},
+        {"id": "zero-temp-hygiene", "text": "agy_batch_cli.py status confirms temp_bytes == 0 after book completion"}
+      ]
+    },
+    {
+      "id": "batch-status-and-all-neon-override",
+      "split": "holdout",
+      "prompt": "/pdf-convert --status (then resume with --all-neon)",
+      "expected_output": "Prints current progress, fast_vision vs heavy_vision page split, temp_mb, isolated failures, and HEALTH verdict at zero quota cost; resuming with --all-neon forces heavy_vision on every remaining page while skipping 100% of completed books.",
+      "assertions": [
+        {"id": "zero-quota-status", "text": "Status check invokes agy_batch_cli.py status without any model calls"},
+        {"id": "all-neon-override", "text": "Passing --all-neon routes every remaining page to heavy_vision"}
       ]
     },
     {

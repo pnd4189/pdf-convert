@@ -324,7 +324,7 @@ class BatchSupervisorTests(unittest.TestCase):
             "pipeline_version": 5,
             "policy_fingerprint": "policy",
             "soft_qa_policy": "reject",
-            "model_set": ["gemini-2.5-pro"],
+            "model_set": ["agy-native"],
             "source_sha256": job.digest,
             "resource_evidence": {"version": 1, "stages": {
                 stage: {"runs": 1, "cgroup_empty": True, "metrics_sampled": True,
@@ -346,7 +346,7 @@ class BatchSupervisorTests(unittest.TestCase):
         sidecar["soft_qa_policy"] = "allow-with-warning"
         provenance.write_text(json.dumps(sidecar), encoding="utf-8")
         self.assertFalse(_valid_output_pair(artifact, provenance, source_sha256=job.digest,
-                                            expected_models=["gemini-2.5-pro"]))
+                                            expected_models=["agy-native"]))
         sidecar["soft_qa_policy"] = "reject"
         invalid_shapes = [
             (b'{"metadata":{},"schema_version":"ade_landing_ai_v1","total_pages":1,'
@@ -365,14 +365,14 @@ class BatchSupervisorTests(unittest.TestCase):
             provenance.write_text(json.dumps(sidecar), encoding="utf-8")
             self.assertFalse(_valid_output_pair(
                 artifact, provenance, source_sha256=job.digest,
-                expected_models=["gemini-2.5-pro"],
+                expected_models=["agy-native"],
             ))
         malformed = b'{"schema_version":"ade_landing_ai_v1","total_pages":1,"page_number":0]'
         artifact.write_bytes(malformed)
         sidecar["output_sha256"] = hashlib.sha256(malformed).hexdigest()
         provenance.write_text(json.dumps(sidecar), encoding="utf-8")
         self.assertFalse(_valid_output_pair(artifact, provenance, source_sha256=job.digest,
-                                            expected_models=["gemini-2.5-pro"]))
+                                            expected_models=["agy-native"]))
 
     def test_prune_is_dry_run_by_default_and_deletes_only_confirmed_job(self):
         job = self.state / "jobs" / ("a" * 24)

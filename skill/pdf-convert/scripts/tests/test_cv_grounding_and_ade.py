@@ -32,7 +32,6 @@ def _load(name: str, filename: str):
 
 qa = _load("test_qa_v31", "step2.75_qa_sweep.py")
 merge = _load("test_merge_v31", "step3_merge.py")
-vgate = _load("test_vgate_v31", "vertex_gate_vision.py")
 prep = _load("test_prep_v31", "prepare_slice_job.py")
 safe_pipe = _load("test_safe_pipe_v31", "safe_pdf_pipeline.py")
 supervisor = _load("test_supervisor_v31", "batch_supervisor.py")
@@ -260,9 +259,8 @@ def test_c1_qa_supports_over_64_page_full_job_and_slice_id_filtering(tmp_path: P
 def test_c2_and_m1_no_agy_bypass_and_worker_limits_accepts_stage(monkeypatch):
     assert not hasattr(safe_pipe, "_resolve_agy")
     assert not hasattr(safe_pipe, "_prepare_agy_home")
-    monkeypatch.setenv("PDF_VERTEX_GATE_URL", "https://aiplatform.googleapis.com")
-    with pytest.raises(safe_pipe.PipelineError, match="non-local"):
-        safe_pipe._validate_vertex_gate_url()
+    assert not hasattr(safe_pipe, "_validate_vertex_gate_url")
+    assert not (SCRIPTS / "vertex_gate_vision.py").exists()
 
     # M1 regression: batch_supervisor._worker_limits(stage="file") must accept stage param
     fake = SimpleNamespace(worker="ok-worker")
@@ -470,50 +468,3 @@ def test_h1_h2_h4_single_pass_merge_openapi_v2_parity_and_atomic_v2(tmp_path: Pa
     assert merge.main() == 1
     assert not (out_fail / "gridfail.json").exists()
 
-
-def test_h5_vertex_gate_vision_filters_thoughts_checks_finish_reason_and_stops_on_423_429(tmp_path: Path, monkeypatch):
-    png = tmp_path / "p.png"
-    png.write_bytes(b"png")
-    with pytest.raises(vgate.GateStopError, match="non-local"):
-        vgate.call_vertex_gate_page(png, "a" * 64, 0, "prompt", "", gate_url="https://aiplatform.googleapis.com")
-
-    # Placeholders stripped from REST contract
-    assert "__SLICE_ID__" not in vgate._extract_rest_contract("slice_id: __SLICE_ID__\nLandingAI ADE extraction contract:\nRule 1")
-
-    for code in (423, 429):
-        def fake_open(_req, timeout=0, _code=code):
-            raise urllib.error.HTTPError("http://127.0.0.1:8795", _code, "STOP", {}, io.BytesIO(b"stopped"))
-        monkeypatch.setattr(vgate.urllib.request, "urlopen", fake_open)
-        with pytest.raises(vgate.GateStopError, match=str(code)):
-            vgate.call_vertex_gate_page(png, "a" * 64, 0, "prompt", "")
-
-    # Non-STOP finishReason must raise (never save truncated/empty markdown)
-    class FakeResp:
-        def __init__(self, payload: dict):
-            self._data = json.dumps(payload).encode("utf-8")
-        def read(self):
-            return self._data
-        def __enter__(self):
-            return self
-        def __exit__(self, *a):
-            return False
-
-    monkeypatch.setattr(vgate.urllib.request, "urlopen", lambda req, timeout=0: FakeResp({
-        "candidates": [{"finishReason": "SAFETY", "content": {"parts": []}}]
-    }))
-    with pytest.raises(RuntimeError, match="finishReason=SAFETY"):
-        vgate.call_vertex_gate_page(png, "a" * 64, 0, "prompt", "")
-
-    # Gemini thought parts must be filtered out cleanly
-    monkeypatch.setattr(vgate.urllib.request, "urlopen", lambda req, timeout=0: FakeResp({
-        "candidates": [{
-            "finishReason": "STOP",
-            "content": {"parts": [
-                {"thought": True, "text": "INTERNAL THINKING DO NOT LEAK"},
-                {"text": f"<!-- VISION_SOURCE: {png.resolve()} sha256={'a'*64} -->\n<a id='0-0' box='[0.1,0.1,0.9,0.2]'></a>Clean text"},
-            ]},
-        }]
-    }))
-    out = vgate.call_vertex_gate_page(png, "a" * 64, 0, "prompt", "")
-    assert "INTERNAL THINKING" not in out
-    assert "Clean text" in out

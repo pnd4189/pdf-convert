@@ -611,7 +611,7 @@ def _reconcile_stale_jobs(state_root: Path) -> None:
 
 
 def _configured_models() -> list[str]:
-    primary = os.environ.get("PDF_VERTEX_MODEL") or os.environ.get("PDF_MODEL") or "gemini-2.5-pro"
+    primary = os.environ.get("PDF_MODEL") or "agy-native"
     models = [primary]
     fallback = os.environ.get("PDF_FALLBACK")
     if fallback:
@@ -945,7 +945,6 @@ class BatchSupervisor:
                     else:
                         command = [*worker_command, snapshot["snapshot"]]
                     allow = ("HOME", "PATH", "LANG", "LC_ALL", "XDG_RUNTIME_DIR", "PDF_MODEL",
-                             "PDF_VERTEX_MODEL", "PDF_VERTEX_GATE_URL", "PDF_VERTEX_PROJECT",
                              "PDF_FALLBACK", "PDF_TIMEOUT", "PDF_SOFT_QA_POLICY",
                              "PDF_EXPORT_V2", "PDF_PARENT_UNIT", "PDF_AGGREGATE_MEMORY_MAX")
                     worker_env = {key: os.environ[key] for key in allow if key in os.environ}
@@ -982,11 +981,14 @@ class BatchSupervisor:
                                 failure = _read_json_object(failure_path, "worker failure checkpoint")
                             except SafetyError:
                                 failure = {}
-                        self._checkpoint(job, "failed", result=self._result_summary(result),
-                                         reason=str(failure.get("reason", "worker failed without a valid checkpoint"))[:1000],
-                                         classification=failure.get("classification", "safety"))
+                        classification = failure.get("classification", "safety")
+                        reason_text = str(failure.get("reason", "worker failed without a valid checkpoint"))[:1000]
+                        self._checkpoint(job, "failed",
+                                         result=self._result_summary(result),
+                                         reason=reason_text,
+                                         classification=classification)
                         failures += 1
-                        if worker_command == ["__SAFE_DEFAULT__"] and failure.get("classification") != "content":
+                        if worker_command == ["__SAFE_DEFAULT__"] and classification != "content":
                             raise SafetyError(str(failure.get("reason", "safe worker failed without a safety classification")))
                         if fail_fast:
                             return 1
@@ -1212,7 +1214,6 @@ def launch_supervisor_service(arguments: list[str]) -> int:
     command = [sys.executable, str(Path(__file__).resolve()), "--inside-service", "--owner", owner, *arguments]
     allow = ("HOME", "PATH", "LANG", "LC_ALL", "XDG_RUNTIME_DIR", "XDG_STATE_HOME",
              "PDF_STATE_ROOT", "PDF_OUTPUT_DIR", "PDF_CONVERT_INVOCATION_CWD", "PDF_MODEL",
-             "PDF_VERTEX_MODEL", "PDF_VERTEX_GATE_URL", "PDF_VERTEX_PROJECT",
              "PDF_FALLBACK", "PDF_TIMEOUT", "PDF_SOFT_QA_POLICY", "PDF_EXPORT_V2",
              "PDF_AGGREGATE_MEMORY_MAX")
     service_env = {key: os.environ[key] for key in allow if key in os.environ}
@@ -1245,6 +1246,7 @@ def launch_supervisor_service(arguments: list[str]) -> int:
     if BatchSupervisor._service_success(result):
         return 0
     printed = False
+    failure_classification: str | None = None
     try:
         state_root, _ = resolve_roots(Path(os.environ.get("PDF_CONVERT_INVOCATION_CWD", Path.cwd())))
         latest_failure: Path | None = None
@@ -1258,6 +1260,7 @@ def launch_supervisor_service(arguments: list[str]) -> int:
                     latest_failure, latest_mtime = candidate, modified
         if latest_failure is not None:
             record = _read_json_object(latest_failure, "latest worker failure")
+            failure_classification = record.get("classification")
             reason = record.get("reason")
             if reason:
                 print(f"pdf-convert: {reason}", file=sys.stderr)
