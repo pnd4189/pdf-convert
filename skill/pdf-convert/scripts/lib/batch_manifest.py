@@ -43,7 +43,7 @@ MAX_MANIFEST_BYTES = 8 * 1024 * 1024
 COVERAGE_FLOOR = 0.95
 
 _DOC_NUMBER_RE = re.compile(r"^(\d{3})(?!\d)")
-_OUTPUT_SUFFIXES = (".provenance.json", ".quality.json", ".ade_v2.json")
+_OUTPUT_SUFFIXES = (".provenance.json", ".quality.json", ".ade_v2.json", ".ade_v1.json")
 
 
 class ManifestError(ValueError):
@@ -71,7 +71,7 @@ def is_conversion_output(name: str) -> bool:
 
 
 def output_page_count(path: str | Path) -> int:
-    """Pages actually present in one conversion output. 0 if unreadable."""
+    """Pages actually present in one conversion output (LandingAI Gen2 or Gen1). 0 if unreadable."""
     try:
         payload = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError, ValueError):
@@ -80,9 +80,13 @@ def output_page_count(path: str | Path) -> int:
         return 0
     metadata = payload.get("metadata")
     if isinstance(metadata, dict):
-        total = metadata.get("total_pages")
-        if isinstance(total, int) and total >= 0:
-            return total
+        for key in ("page_count", "total_pages"):
+            total = metadata.get(key)
+            if isinstance(total, int) and total >= 0:
+                return total
+    structure = payload.get("structure")
+    if isinstance(structure, dict) and isinstance(structure.get("children"), list):
+        return len(structure["children"])
     split = payload.get("split_level")
     return len(split) if isinstance(split, list) else 0
 

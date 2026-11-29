@@ -238,28 +238,34 @@ def stitch_part_artifacts(
     source_basename: str,
     source_sha256: str,
     total_source_pages: int,
+    primary_format: str = "v2",
+    export_v1: bool = False,
     export_v2: bool = False,
     provenance_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Stream-stitch ordered part ADE JSON artifacts into one unified book JSON.
 
     Each element of `part_entries` must provide:
-      - `output_json`: path to the part's validated ADE v1 JSON
+      - `output_json`: path to the part's validated internal ADE v1 JSON
       - `page_offset`: zero-based page offset of this part inside the full book
 
     Rewrites page numbers and all `{pnum}-*` anchor/table/cell IDs consistently,
     verifies page coverage >= 95% of `total_source_pages`, validates JSON syntax
-    and zero `VISION_SOURCE` leakage, and commits `<book>.json`, `.provenance.json`,
-    and optional `.ade_v2.json` atomically.
+    and zero `VISION_SOURCE` leakage, and commits `<book>.json` (defaulting to
+    LandingAI Gen2 `dpt-3` OpenAPI v1.1.0 when `primary_format="v2"`),
+    `.provenance.json`, and optional `.ade_v1.json` / `.ade_v2.json` atomically.
     """
     if not part_entries:
         raise StitchError("cannot stitch an empty part list")
+    if primary_format not in {"v2", "v1"}:
+        raise StitchError(f"unsupported primary_format: {primary_format}")
     output_json = output_json.resolve()
     output_dir = output_json.parent
     output_dir.mkdir(parents=True, exist_ok=True)
     stem = output_json.stem
     provenance_path = output_dir / f"{stem}.provenance.json"
     v2_path = output_dir / f"{stem}.ade_v2.json"
+    v1_path = output_dir / f"{stem}.ade_v1.json"
 
     encoder = json.JSONEncoder(ensure_ascii=False)
     total_pages = 0
@@ -415,13 +421,29 @@ def stitch_part_artifacts(
                     raise StitchError("stitched public JSON leaked VISION_SOURCE")
                 tail = win[-16:]
 
-        # Optional ADE Gen2 export staged before commit
+        # Stage final primary output (LandingAI Gen2 by default) + optional legacy sidecar
         v2_written: str | None = None
-        if export_v2 and temporary_path.stat().st_size <= 256 * 1024 * 1024:
+        v1_written: str | None = None
+        final_schema_version = schema_version
+        if primary_format == "v2":
+            if temporary_path.stat().st_size > 256 * 1024 * 1024:
+                raise StitchError("stitched artifact exceeds 256 MiB bound for Gen2 structure export")
             v1_loaded = json.loads(temporary_path.read_text(encoding="utf-8"))
             v2_payload = build_landingai_v2_export(v1_loaded)
-            v2_temp = _stage_json_temp(output_dir, f".{stem}.ade_v2.json.", v2_payload)
-            v2_written = str(v2_path)
+            v2_temp = _stage_json_temp(output_dir, f".{stem}.gen2.json.", v2_payload)
+            _validate_json_syntax(v2_temp)
+            final_schema_version = str(v2_payload["metadata"]["schema_version"])
+            primary_sha = sha256_file(v2_temp)
+            v2_written = str(output_json)
+            if export_v1:
+                v1_written = str(v1_path)
+        else:
+            primary_sha = sha256_file(temporary_path)
+            if export_v2 and temporary_path.stat().st_size <= 256 * 1024 * 1024:
+                v1_loaded = json.loads(temporary_path.read_text(encoding="utf-8"))
+                v2_payload = build_landingai_v2_export(v1_loaded)
+                v2_temp = _stage_json_temp(output_dir, f".{stem}.ade_v2.json.", v2_payload)
+                v2_written = str(v2_path)
 
         prov_payload = {
             "version": 1,
@@ -430,16 +452,25 @@ def stitch_part_artifacts(
             "source_sha256": source_sha256,
             "source_pages": total_source_pages,
             "page_count": total_pages,
-            "schema_version": schema_version,
-            "output_sha256": sha256_file(temporary_path),
+            "schema_version": final_schema_version,
+            "output_sha256": primary_sha,
             **(provenance_meta or {}),
         }
         prov_temp = _stage_json_temp(output_dir, f".{stem}.provenance.json.", prov_payload)
 
-        if v2_temp is not None:
-            os.replace(v2_temp, v2_path)
+        if primary_format == "v2":
+            assert v2_temp is not None
+            if export_v1:
+                os.replace(temporary_path, v1_path)
+            else:
+                temporary_path.unlink(missing_ok=True)
+            os.replace(v2_temp, output_json)
             v2_temp = None
-        os.replace(temporary_path, output_json)
+        else:
+            if v2_temp is not None:
+                os.replace(v2_temp, v2_path)
+                v2_temp = None
+            os.replace(temporary_path, output_json)
         os.replace(prov_temp, provenance_path)
         prov_temp = None
 
@@ -453,7 +484,8 @@ def stitch_part_artifacts(
             "output_json": str(output_json),
             "provenance_json": str(provenance_path),
             "ade_v2_json": v2_written,
-            "metadata": metadata,
+            "ade_v1_json": v1_written,
+            "metadata": {**metadata, "page_count": total_pages, "schema_version": final_schema_version},
         }
     except Exception:
         temporary_path.unlink(missing_ok=True)

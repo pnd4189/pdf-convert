@@ -40,7 +40,7 @@
     {
       "id": "folder-batch-dynamic-routing-and-zero-temp",
       "split": "train",
-      "prompt": "/pdf-convert --folder /path/to/50-books --output /path/to/json --max-pages 100 --export-v2",
+      "prompt": "/pdf-convert --folder /path/to/50-books --output /path/to/json --max-pages 100",
       "expected_output": "Discovers live agy models via swarm(action='models', all=True) + lib/model_selector.py (no hardcoded model IDs, zero Vertex/external APIs), plans all PDFs while isolating corrupt ones, routes clean text pages to fast_vision (Hydrogen Low) and complex table/diagram/scan pages to heavy_vision (Neon Medium) in homogeneous slices via agy_batch_cli.py, deletes slice PNGs and split intermediates immediately after verification (temp_bytes == 0), and pauses cleanly at --max-pages 100 with exact resume command.",
       "assertions": [
         {"id": "zero-external-api", "text": "Makes zero calls to vertex-gate, aiplatform.googleapis.com, or headless agy -p"},

@@ -437,25 +437,34 @@ def _build_slice_prompt(
     return prompt
 
 
-def _promote_single_part_output(part_json: Path, final_json: Path, *, export_v2: bool) -> dict[str, Any]:
+def _promote_single_part_output(part_json: Path, final_json: Path, *, export_v1: bool) -> dict[str, Any]:
+    """Promote LandingAI Gen2 (.ade_v2.json) as default primary <book>.json + optional legacy .ade_v1.json."""
     out_dir = final_json.parent
     out_dir.mkdir(parents=True, exist_ok=True)
     stem, src_stem, src_dir = final_json.stem, part_json.stem, part_json.parent
     final_prov = out_dir / f"{stem}.provenance.json"
-    final_v2 = out_dir / f"{stem}.ade_v2.json"
+    final_v1 = out_dir / f"{stem}.ade_v1.json"
     src_prov = src_dir / f"{src_stem}.provenance.json"
     src_v2 = src_dir / f"{src_stem}.ade_v2.json"
-    v2_written: str | None = None
-    if export_v2 and src_v2.is_file():
-        _copy_atomic(src_v2, final_v2)
-        v2_written = str(final_v2)
-    _copy_atomic(part_json, final_json)
+
+    if not src_v2.is_file():
+        raise StitchError(f"missing LandingAI Gen2 artifact for single-part promote: {src_v2}")
+
+    v1_written: str | None = None
+    if export_v1:
+        _copy_atomic(part_json, final_v1)
+        v1_written = str(final_v1)
+    _copy_atomic(src_v2, final_json)
     if src_prov.is_file():
-        _copy_atomic(src_prov, final_prov)
+        prov = json.loads(src_prov.read_text(encoding="utf-8"))
+        prov["schema_version"] = "ade_landing_ai_v2_structure"
+        prov["output_sha256"] = sha256_file(final_json)
+        write_json_atomic(final_prov, prov)
     return {
         "output_json": str(final_json),
         "provenance_json": str(final_prov) if final_prov.is_file() else None,
-        "ade_v2_json": v2_written,
+        "ade_v2_json": str(final_json),
+        "ade_v1_json": v1_written,
         "pages_present": output_page_count(final_json),
     }
 
@@ -481,7 +490,6 @@ def _finalize_part(
     resume: dict[str, Any],
     *,
     soft_policy: str,
-    export_v2: bool,
 ) -> tuple[bool, str | None]:
     """Merge a completed part into its verified part JSON and immediately delete part intermediates."""
     doc_key = str(entry["doc_key"])
@@ -534,7 +542,8 @@ def _finalize_part(
         "--scaffold-dir", str(canonical_scaf),
         "--output-dir", str(part_out_dir),
     ]
-    if is_single_part and export_v2:
+    # Single-part books always emit LandingAI Gen2 (.ade_v2.json) to promote as default <book>.json.
+    if is_single_part:
         merge_cmd.append("--export-v2")
     merged = subprocess.run(merge_cmd, capture_output=True, text=True, check=False)
     part_json = part_out_dir / f"part-{p_idx:04d}.json"
@@ -558,9 +567,9 @@ def _finalize_book(
     entry: dict[str, Any],
     *,
     soft_policy: str,
-    export_v2: bool,
+    export_v1: bool,
 ) -> tuple[bool, str | None, str | None, str | None]:
-    """Promote single-part output or stitch multi-part book, then wipe all book temp files."""
+    """Promote single-part output or stitch multi-part book (LandingAI Gen2 default), then wipe all book temp files."""
     doc_key = str(entry["doc_key"])
     out_dir = Path(state["output_dir"])
     out_stem = str(entry["output_stem"])
@@ -568,10 +577,10 @@ def _finalize_book(
     try:
         if len(entry["parts"]) == 1:
             res = _promote_single_part_output(
-                Path(entry["parts"][0]["output_json"]), final_json, export_v2=export_v2
+                Path(entry["parts"][0]["output_json"]), final_json, export_v1=export_v1
             )
             pages_final = res["pages_present"]
-            final_v2 = res["ade_v2_json"]
+            final_v1 = res["ade_v1_json"]
         else:
             stitched = stitch_part_artifacts(
                 entry["parts"],
@@ -579,24 +588,26 @@ def _finalize_book(
                 source_basename=entry["source_basename"],
                 source_sha256=entry["source_sha256"],
                 total_source_pages=int(entry["source_pages"]),
-                export_v2=export_v2,
+                primary_format="v2",
+                export_v1=export_v1,
                 provenance_meta={
                     "pipeline_version": PIPELINE_VERSION,
                     "runtime": "agy-native",
                     "soft_qa_policy": soft_policy,
                 },
             )
-            pages_final = int(stitched["metadata"]["total_pages"])
-            final_v2 = stitched["ade_v2_json"]
+            pages_final = int(stitched["metadata"]["page_count"])
+            final_v1 = stitched["ade_v1_json"]
 
         entry["status"] = "complete"
         entry["final_output"] = str(final_json)
-        entry["final_v2"] = final_v2
+        entry["final_v1"] = final_v1
+        entry["schema_version"] = "ade_landing_ai_v2_structure"
         entry["pages_present"] = pages_final
         entry["completed_at"] = time.time()
         entry.pop("error", None)
         _cleanup_book_temps(state_root, doc_key)
-        return True, str(final_json), final_v2, None
+        return True, str(final_json), final_v1, None
     except Exception as exc:
         err = f"final stitch/promote failed: {exc}"[:300]
         entry["status"] = "failed"
@@ -705,7 +716,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
             state["order_keys"] = order_keys
             state["options"] = {
                 "max_pages_per_part": args.max_pages_per_part,
-                "export_v2": bool(args.export_v2),
+                "export_v1": bool(args.export_v1),
                 "all_neon": bool(args.all_neon),
                 "soft_policy": args.soft_policy,
                 "stage_local": bool(args.stage_local),
@@ -803,7 +814,7 @@ def cmd_next_slice(args: argparse.Namespace) -> int:
             all_neon = bool(args.all_neon or opts.get("all_neon", False))
             stage_local = bool(opts.get("stage_local", False))
             soft_policy = str(opts.get("soft_policy") or "allow-with-warning")
-            export_v2 = bool(opts.get("export_v2", False))
+            export_v1 = bool(opts.get("export_v1", False))
             docs = state["documents"]
 
             # Iterative loop inside the single lock eliminates any re-entrant flock deadlock
@@ -863,7 +874,7 @@ def cmd_next_slice(args: argparse.Namespace) -> int:
                 active_part = next((p for p in entry["parts"] if p.get("status") != "complete"), None)
                 if active_part is None:
                     ok_b, _, _, err_b = _finalize_book(
-                        state_root, state, entry, soft_policy=soft_policy, export_v2=export_v2
+                        state_root, state, entry, soft_policy=soft_policy, export_v1=export_v1
                     )
                     _save_state(state_path, state)
                     if not ok_b:
@@ -885,7 +896,7 @@ def cmd_next_slice(args: argparse.Namespace) -> int:
                 if not pending_ids:
                     # Crash recovery: all pages of this part were already saved, finish merge now.
                     ok_p, err_p = _finalize_part(
-                        state_root, entry, active_part, resume, soft_policy=soft_policy, export_v2=export_v2
+                        state_root, entry, active_part, resume, soft_policy=soft_policy
                     )
                     if not ok_p:
                         entry["status"] = "failed"
@@ -896,7 +907,7 @@ def cmd_next_slice(args: argparse.Namespace) -> int:
                         return 0
                     if all(p.get("status") == "complete" for p in entry["parts"]):
                         ok_b, _, _, err_b = _finalize_book(
-                            state_root, state, entry, soft_policy=soft_policy, export_v2=export_v2
+                            state_root, state, entry, soft_policy=soft_policy, export_v1=export_v1
                         )
                         _save_state(state_path, state)
                         if not ok_b:
@@ -1053,7 +1064,7 @@ def cmd_commit_slice(args: argparse.Namespace) -> int:
             p_count = int(active_part["page_count"])
             opts = state.get("options") or {}
             soft_policy = str(opts.get("soft_policy") or "allow-with-warning")
-            export_v2 = bool(opts.get("export_v2", False))
+            export_v1 = bool(opts.get("export_v1", False))
 
             part_dir = state_root / "part-work" / doc_key / f"part-{p_idx:04d}"
             canonical_md = part_dir / "pages"
@@ -1147,12 +1158,12 @@ def cmd_commit_slice(args: argparse.Namespace) -> int:
             part_complete = False
             book_complete = False
             final_output: str | None = None
-            final_v2: str | None = None
+            final_v1: str | None = None
 
             # Check part completion
             if len(resume["pages"]) == p_count:
                 ok_p, err_p = _finalize_part(
-                    state_root, entry, active_part, resume, soft_policy=soft_policy, export_v2=export_v2
+                    state_root, entry, active_part, resume, soft_policy=soft_policy
                 )
                 if not ok_p:
                     entry["status"] = "failed"
@@ -1165,8 +1176,8 @@ def cmd_commit_slice(args: argparse.Namespace) -> int:
 
             # Check full book completion
             if part_complete and all(p.get("status") == "complete" for p in entry["parts"]):
-                ok_b, final_output, final_v2, _ = _finalize_book(
-                    state_root, state, entry, soft_policy=soft_policy, export_v2=export_v2
+                ok_b, final_output, final_v1, _ = _finalize_book(
+                    state_root, state, entry, soft_policy=soft_policy, export_v1=export_v1
                 )
                 book_complete = ok_b
                 book_failed = not ok_b
@@ -1181,7 +1192,8 @@ def cmd_commit_slice(args: argparse.Namespace) -> int:
                 "part_complete": part_complete,
                 "book_complete": book_complete,
                 "final_output": final_output,
-                "final_v2": final_v2,
+                "final_v1": final_v1,
+                "schema_version": "ade_landing_ai_v2_structure" if book_complete else None,
                 "temp_bytes": _temp_bytes(state_root),
             }, ensure_ascii=False, indent=2))
             return 0
@@ -1307,7 +1319,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_plan.add_argument("--max-pages-per-part", type=int, default=DEFAULT_MAX_PAGES_PER_PART)
     p_plan.add_argument("--order", choices=("size-asc", "name"), default="size-asc")
     p_plan.add_argument("--recursive", action="store_true")
-    p_plan.add_argument("--export-v2", action="store_true")
+    p_plan.add_argument("--export-v1", action="store_true", help="Also emit legacy Gen1 flat <book>.ade_v1.json (default <book>.json is LandingAI Gen2)")
+    p_plan.add_argument("--export-v2", action="store_true", help=argparse.SUPPRESS)
     p_plan.add_argument("--all-neon", action="store_true")
     p_plan.add_argument("--soft-policy", choices=("allow-with-warning", "reject"), default="allow-with-warning")
     p_plan.add_argument("--retry-failed", action="store_true")

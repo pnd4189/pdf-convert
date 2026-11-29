@@ -16,16 +16,18 @@ compatibility: >-
   ($HOME/.claude/skills/.venv/bin/python3) with scripts/requirements.txt installed (PyMuPDF,
   OpenCV, RapidOCR, Pillow, pypdf). Zero external API keys or Vertex AI calls.
 metadata:
-  version: "4.0.0"
+  version: "4.1.0"
+  landingai_standard: "dpt-3 / OpenAPI v1.1.0"
+  landingai_checked: "2026-11-29"
 ---
 
-# PDF Convert v4.0 — Agy-Native Dynamic Routing & O(1) ADE Pipeline
+# PDF Convert v4.1 — Agy-Native Dynamic Routing & LandingAI Gen2 ADE Pipeline
 
 Convert single PDFs, massive 800+ page books, or entire folders of 50–100 PDFs into verbatim,
-visually grounded Markdown and structured ADE JSON (LandingAI Gen1 v1-compatible plus optional
-Gen2 `dpt-3` OpenAPI v1.1.0 hierarchical `structure` export). Runs **100% inside interactive
-`agy` on your Google AI Pro / AI Ultra quota pool** — zero external APIs, zero Vertex AI, zero
-hardcoded model IDs, and `O(1)` temporary RAM/disk hygiene.
+visually grounded Markdown and **LandingAI's latest Gen2 (`dpt-3` / OpenAPI v1.1.0) hierarchical
+ADE JSON** as the default `<book>.json` (with optional `--export-v1` legacy flat sidecar). Runs
+**100% inside interactive `agy` on your Google AI Pro / AI Ultra quota pool** — zero external
+APIs, zero Vertex AI, zero hardcoded model IDs, and `O(1)` temporary RAM/disk hygiene.
 
 ## Activation boundary
 
@@ -53,7 +55,7 @@ Accept all requests under one `/pdf-convert` surface:
 | `--max-pages-per-part N` | `200` | Lossless split threshold for huge books (stitched back into 1 JSON) |
 | `--max-pages N` / `--max-books N` | `0` (all) | Session cap to preserve `agy` quota for other work; re-run to resume |
 | `--all-neon` (`--heavy-only`) | `false` | Force `heavy_vision` on every page (skip `fast_vision` routing) |
-| `--export-v2` | `false` | Also emit LandingAI Gen2 OpenAPI v1.1.0 `<book>.ade_v2.json` |
+| `--export-v1` | `false` | Also emit legacy Gen1 flat `<book>.ade_v1.json` sidecar (default `<book>.json` is already latest LandingAI Gen2 `dpt-3` / OpenAPI v1.1.0) |
 | `--dry-run` / `--status` / `--retry-failed` | — | Preview plan (0 quota), print live `HEALTH:` & temp MB, or retry failed PDFs |
 | `--no-swarm` | `false` | Use `run_workflow` (`agy_pdf_workflow.py`) instead of exact-effort micro-workers |
 
@@ -95,7 +97,7 @@ skill directory.
    ```
 2. **Initialize / refresh durable batch plan (0 quota):**
    Run `agy_batch_cli.py plan` (without `--dry-run`, forwarding `--max-pages-per-part`,
-   `--order`, `--recursive`, `--export-v2`, `--all-neon`, `--retry-failed`). Corrupt/unreadable
+   `--order`, `--recursive`, `--export-v1`, `--all-neon`, `--retry-failed`). Corrupt/unreadable
    PDFs are isolated automatically; already-verified books (`>= 95%` coverage) are skipped.
 3. **Discover live `agy` models & quotas (unless `--no-swarm`):**
    - Call `swarm(action="models", all=True)` and save the JSON response to `<state-root>/live_models.json`.
@@ -142,7 +144,7 @@ skill directory.
 
 1. Every readable target book covers `>= 95%` of source pages with `VISION_SOURCE`-checked pages
    passing `step2.75_qa_sweep.py` and zero `VISION_SOURCE` leakage in `<book>.json`.
-2. Final `<book>.json` + `<book>.provenance.json` (+ `<book>.ade_v2.json` when `--export-v2`)
+2. Final `<book>.json` (LandingAI Gen2 `structure`) + `<book>.provenance.json` (+ `<book>.ade_v1.json` when `--export-v1`)
    pass syntax & cell-bbox validation.
 3. `agy_batch_cli.py status` reports `temp_bytes == 0` (`0.00 MB` leftover temp files) and
    `HEALTH: DONE` (or explicitly lists isolated corrupt PDFs / `PAUSED_LIMIT` resume command).

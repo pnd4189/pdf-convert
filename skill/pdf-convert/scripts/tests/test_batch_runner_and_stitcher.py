@@ -108,6 +108,7 @@ def test_venv_bind_root_handles_symlinked_python_under_home(tmp_path: Path, monk
 def test_batch_manifest_excludes_ade_v2_sidecar():
     assert is_conversion_output("book.json") is True
     assert is_conversion_output("book.ade_v2.json") is False
+    assert is_conversion_output("book.ade_v1.json") is False
     assert is_conversion_output("book.provenance.json") is False
     assert is_conversion_output("book.quality.json") is False
 
@@ -138,29 +139,32 @@ def test_part_stitcher_lossless_split_reuse_and_streaming_stitch(tmp_path: Path)
         source_basename=src_pdf.name,
         source_sha256=sha256_file(src_pdf),
         total_source_pages=5,
-        export_v2=True,
+        export_v1=True,
     )
     assert final_json.is_file()
     assert Path(res["provenance_json"]).is_file()
-    assert res["ade_v2_json"] and Path(res["ade_v2_json"]).is_file()
+    assert res["ade_v1_json"] and Path(res["ade_v1_json"]).is_file()
 
-    stitched = json.loads(final_json.read_text(encoding="utf-8"))
-    assert stitched["metadata"]["total_pages"] == 5
-    assert [sp["page_number"] for sp in stitched["split_level"]] == [0, 1, 2, 3, 4]
-    assert "2-0" in stitched["grounding"]
-    assert "2-t0-r0-c0" in stitched["grounding"]
-    assert stitched["grounding"]["2-t0-r0-c0"]["page"] == 2
-    assert stitched["grounding"]["2-t0-r0-c0"]["position"]["chunk_id"] == "2-1"
-    assert "<a id='4-0'></a>" in stitched["split_level"][4]["markdown"]
-    assert "<td id='4-t0-r0-c0'>" in stitched["top_level"]["full_markdown"]
-    assert stitched["grounding"] == stitched["grounding_map"]
-
-    v2 = json.loads(Path(res["ade_v2_json"]).read_text(encoding="utf-8"))
+    # Primary output <book>.json is now LandingAI Gen2 (dpt-3 / OpenAPI v1.1.0) by default!
+    v2 = json.loads(final_json.read_text(encoding="utf-8"))
+    assert v2["metadata"]["schema_version"] == "ade_landing_ai_v2_structure"
     assert v2["metadata"]["page_count"] == 5
     assert v2["structure"]["type"] == "document"
     assert len(v2["structure"]["children"]) == 5
     assert v2["structure"]["children"][4]["grounding"]["page"] == 5
     assert "4-t0-r0-c0" in v2["markdown"]
+
+    # Optional legacy Gen1 sidecar (.ade_v1.json) keeps rewritten IDs & mirrored grounding_map
+    v1 = json.loads(Path(res["ade_v1_json"]).read_text(encoding="utf-8"))
+    assert v1["metadata"]["total_pages"] == 5
+    assert [sp["page_number"] for sp in v1["split_level"]] == [0, 1, 2, 3, 4]
+    assert "2-0" in v1["grounding"]
+    assert "2-t0-r0-c0" in v1["grounding"]
+    assert v1["grounding"]["2-t0-r0-c0"]["page"] == 2
+    assert v1["grounding"]["2-t0-r0-c0"]["position"]["chunk_id"] == "2-1"
+    assert "<a id='4-0'></a>" in v1["split_level"][4]["markdown"]
+    assert "<td id='4-t0-r0-c0'>" in v1["top_level"]["full_markdown"]
+    assert v1["grounding"] == v1["grounding_map"]
 
     trunc_out = tmp_path / "out" / "trunc.json"
     with pytest.raises(StitchError, match="coverage too low"):

@@ -106,10 +106,10 @@ def test_agy_batch_cli_multibook_split_stitch_escalation_resume_and_zero_temp(tm
     assert dry["pending_pages"] == 7
     assert not (state_root / "batch-state.json").exists()
 
-    # 2. Real plan
+    # 2. Real plan (LandingAI Gen2 is default; also pass --export-v1 to test legacy sidecar)
     rc, planned = _run_json([
         "plan", "--folder", str(folder), "--output-dir", str(out_dir),
-        "--state-root", str(state_root), "--max-pages-per-part", "2", "--order", "name", "--export-v2",
+        "--state-root", str(state_root), "--max-pages-per-part", "2", "--order", "name", "--export-v1",
     ], capsys)
     assert rc == 0 and planned["mode"] == "planned"
 
@@ -155,7 +155,10 @@ def test_agy_batch_cli_multibook_split_stitch_escalation_resume_and_zero_temp(tm
     assert ("01_small.pdf", "fast_vision", [0, 1], 150) in seen_roles
     assert ("01_small.pdf", "heavy_vision", [1], 250) in seen_roles
     assert (out_dir / "01-small.json").is_file()
-    assert (out_dir / "01-small.ade_v2.json").is_file()
+    assert (out_dir / "01-small.ade_v1.json").is_file()
+    small = json.loads((out_dir / "01-small.json").read_text(encoding="utf-8"))
+    assert small["metadata"]["schema_version"] == "ade_landing_ai_v2_structure"
+    assert small["structure"]["type"] == "document" and len(small["structure"]["children"]) == 2
 
     # Check PAUSED_LIMIT status
     rc, st_mid = _run_json(["status", "--state-root", str(state_root), "--json"], capsys)
@@ -182,15 +185,18 @@ def test_agy_batch_cli_multibook_split_stitch_escalation_resume_and_zero_temp(tm
     # Verify 02_large.pdf page 2 (part 2, local page_id 0) routed to heavy_vision because of the ruled table!
     assert any(bn == "02_large.pdf" and r == "heavy_vision" and pids == [0] for bn, r, pids, _ in seen_roles)
 
-    # Verify stitched unified JSON + .ade_v2.json + .provenance.json
+    # Verify stitched unified LandingAI Gen2 JSON + legacy .ade_v1.json + .provenance.json
     large_json = out_dir / "02-large.json"
     assert large_json.is_file()
-    assert (out_dir / "02-large.ade_v2.json").is_file()
+    assert (out_dir / "02-large.ade_v1.json").is_file()
     assert (out_dir / "02-large.provenance.json").is_file()
     stitched = json.loads(large_json.read_text(encoding="utf-8"))
-    assert stitched["metadata"]["total_pages"] == 5
-    assert [sp["page_number"] for sp in stitched["split_level"]] == [0, 1, 2, 3, 4]
-    assert "VISION_SOURCE" not in stitched["top_level"]["full_markdown"]
+    assert stitched["metadata"]["schema_version"] == "ade_landing_ai_v2_structure"
+    assert stitched["metadata"]["page_count"] == 5
+    assert [pg["grounding"]["page"] for pg in stitched["structure"]["children"]] == [1, 2, 3, 4, 5]
+    assert "VISION_SOURCE" not in stitched["markdown"]
+    legacy = json.loads((out_dir / "02-large.ade_v1.json").read_text(encoding="utf-8"))
+    assert [sp["page_number"] for sp in legacy["split_level"]] == [0, 1, 2, 3, 4]
 
     # STRICT O(1) DISK HYGIENE: temp_bytes MUST be literally 0 bytes after completion!
     rc, st_end = _run_json(["status", "--state-root", str(state_root), "--json"], capsys)

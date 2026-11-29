@@ -1,8 +1,17 @@
 # ADE Contract & LandingAI Schema Reference
 
 This reference defines the exact Markdown, ontology, coordinate, and JSON contracts used by
-`/pdf-convert` v3.1.0, calibrated directly against LandingAI ADE OpenAPI v1.1.0 and live
-`dpt-2`, `dpt-3-pro`, and `dpt-3-verity` outputs.
+`/pdf-convert` v4.1.0, calibrated directly against **LandingAI ADE Gen2 (`dpt-3` / `/v2/parse`
+OpenAPI v1.1.0)** and live `dpt-2`, `dpt-3-pro`, and `dpt-3-verity` outputs.
+
+## 0. LandingAI Version Baseline & Monthly Check
+
+- **Tracked Standard:** LandingAI ADE Gen2 (`dpt-3` / `/v2/parse` OpenAPI `v1.1.0`)
+- **Last Checked:** `2026-11-29` (`https://docs.landing.ai/`)
+- **Update Cadence:** Check `https://docs.landing.ai/` once per month (automated monthly reminder)
+  for any newer DPT model generation, OpenAPI version, chunk/ontology type, or grounding schema
+  change, and upgrade `lib/ade_grounding.py`, `ade_prompt_vision.txt`, and this contract to keep
+  the default `<book>.json` aligned with LandingAI's latest standard.
 
 ## 1. Two-stage LandingAI-parity architecture
 
@@ -36,8 +45,8 @@ This reference defines the exact Markdown, ontology, coordinate, and JSON contra
 3. **Single-Pass Atomic Merge (`scripts/step3_merge.py`)**:
    - Pre-indexes `render_manifest.json` once and processes each page exactly once into bounded
      temporary fragments before assembling `<name>.json`.
-   - Stages `<name>.ade_v2.json` (when `--export-v2`) and `<name>.provenance.json` before
-     atomically replacing `<name>.json`.
+   - Emits an internal Gen1 part artifact plus `<name>.ade_v2.json`; `agy_batch_cli.py` then
+     promotes the Gen2 structure as the public `<book>.json` (Gen1 kept only with `--export-v1`).
 
 ## 2. Page Markdown syntax (`page_<zero_based>.md`)
 
@@ -74,17 +83,17 @@ accepted by QA and merge:
 
 ## 4. Output JSON schemas
 
-### Default ADE v1 (`<name>.json`, stream-validated by `lib/ade_stream_contract.py`)
+### Default: Latest LandingAI ADE Gen2 (`<name>.json`, `dpt-3` / OpenAPI v1.1.0)
 
-Contains `metadata`, `top_level.full_markdown` (boxes and `VISION_SOURCE` stripped), `split_level`,
-`chunk_level` (preserving any leading text before the first anchor), `grounding`, and mirrored
-`grounding_map`.
-
-### Optional ADE Gen2 (`<name>.ade_v2.json`, `--export-v2` or `PDF_EXPORT_V2=1`)
-
-Matches LandingAI `/v2/parse` OpenAPI v1.1.0:
+Emitted by default for every single-part and stitched multi-part book:
+- `markdown`: full document Markdown (boxes and `VISION_SOURCE` stripped).
+- `metadata`: `source`, `page_count`, `output_markdown_chars`, `range_units: "unicode_codepoints"`, `schema_version: "ade_landing_ai_v2_structure"`, `total_chunks`, `grounded_elements`.
 - `structure`: `{"type": "document", "children": [...]}` (no `id` on `document`).
-- `page` nodes: `{"type": "page", "status": "ok", "grounding": {"page": 1-based, "box": full-page, "range": {start, end}}, "children": [...]}` (no `id` on `page`; `range.start` excludes inter-page `"\n\n"`).
-- `table` nodes carry `children` (`table_cell` nodes) and omit `atomic_grounding`.
+- `page` nodes: `{"type": "page", "status": "ok", "grounding": {"page": 1-based, "box": {"xmin": 0.0, "ymin": 0.0, "xmax": 1.0, "ymax": 1.0}, "range": {"start", "end"}}, "children": [...]}` (no `id` on `page`; `range.start` excludes inter-page `"\n\n"`).
+- `table` nodes carry `children` (`table_cell` nodes with `row`, `col`, `rowspan`, `colspan`, `box`, `range`) and omit `atomic_grounding`.
 - Missing boxes serialize as `null`, never fabricated `[0, 0, 1, 1]`.
 - `atomic_grounding` ranges are clamped cleanly within `[start, end]` after stripping ontology wrappers.
+
+### Optional Legacy ADE Gen1 (`<name>.ade_v1.json`, `--export-v1`)
+
+Flat Gen1 format (`metadata`, `top_level.full_markdown`, `split_level`, `chunk_level`, `grounding`, mirrored `grounding_map`, stream-validated by `lib/ade_stream_contract.py`) for compatibility with legacy pipelines.
