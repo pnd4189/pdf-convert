@@ -40,6 +40,10 @@ ANCHOR_RE = re.compile(
     rf"""<a\s+id\s*=\s*['"]({_PAGE_ID_PATTERN})['"]\s*(?:box\s*=\s*['"]([^'"]+)['"])?\s*>\s*</a>""",
     re.IGNORECASE,
 )
+MALFORMED_ANCHOR_RE = re.compile(
+    r"""<a\s+id\s*=\s*['"][^'"]*['"][^>]*>(?:\s*<a\s*/>|\s*(?!</a>))|<a\s+id\s*=\s*['"][^'"]*['"][^>]*/>""",
+    re.IGNORECASE,
+)
 
 
 def _validate_box(box_str: str) -> bool:
@@ -427,6 +431,11 @@ def run_qa(
         anchors = ANCHOR_RE.findall(content)
         if not anchors:
             issues.append("[CRITICAL] Thiếu hoàn toàn thẻ neo <a id='X-Y'>")
+        for m_bad in MALFORMED_ANCHOR_RE.finditer(content):
+            snippet = m_bad.group(0)[:60]
+            issues.append(
+                f"[CRITICAL] Thẻ neo <a id=...> viết sai cú pháp đóng ({snippet}) — bắt buộc đóng đúng `</a>`"
+            )
         for a_id, box in anchors:
             if a_id in seen_page_ids:
                 issues.append(f"[CRITICAL] Chunk '{a_id}' bị lặp trong cùng một trang")

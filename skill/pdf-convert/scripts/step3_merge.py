@@ -29,11 +29,11 @@ from lib.batch_policy import MAX_METADATA_PAGES, MERGE_ELEMENTS, MERGE_INPUT_BYT
 
 # ── Regex Patterns ───────────────────────────────────────────────────────
 ANCHOR_PARSE_RE = re.compile(
-    r"""<a\s+id\s*=\s*['"]([^'"]+)['"]\s*(?:box\s*=\s*['"]([^'"]+)['"])?\s*>\s*</a>""",
+    r"""<a\s+id\s*=\s*['"]([^'"]+)['"]\s*(?:box\s*=\s*['"]([^'"]+)['"])?\s*(?:>\s*</?a\s*/?>|/>)""",
     re.IGNORECASE,
 )
 CLEAN_ANCHOR_RE = re.compile(
-    r"(<a\s+id\s*=\s*['\"][^'\"]+['\"])\s*box\s*=\s*['\"][^'\"]+['\"](\s*>\s*</a>)",
+    r"(<a\s+id\s*=\s*['\"][^'\"]+['\"])(?:\s+box\s*=\s*['\"][^'\"]+['\"])?\s*(?:>\s*</?a\s*/?>|/>)",
     re.IGNORECASE,
 )
 SIMPLE_ANCHOR_RE = re.compile(
@@ -121,8 +121,8 @@ def process_page(
             "box": parse_box(a_box) if a_box else None,
         }
 
-    # 2. Strip box='...' from public Markdown.
-    clean_md = CLEAN_ANCHOR_RE.sub(r"\1\2", raw_md)
+    # 2. Strip box='...' and normalize malformed self-closing anchors (`<a/>`) in public Markdown.
+    clean_md = CLEAN_ANCHOR_RE.sub(r"\1></a>", raw_md)
 
     # 3. Split chunks using clean anchors.
     chunks = []

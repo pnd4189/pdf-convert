@@ -279,7 +279,7 @@ def _render_single_page_png(pdf_doc: Any, page_index: int, png_path: Path, dpi: 
         p1 = page_index + 1
         prefix = png_path.with_suffix("")
         proc = subprocess.run(
-            ["pdftoppm", "-png", "-singlefile", "-r", str(dpi), "-f", str(p1), "-l", str(p1), str(pdf_path), str(prefix)],
+            ["pdftoppm", "-png", "-singlefile", "-cropbox", "-r", str(dpi), "-f", str(p1), "-l", str(p1), str(pdf_path), str(prefix)],
             capture_output=True, text=True, check=False,
         )
         if proc.returncode != 0 or not png_path.is_file():

@@ -468,3 +468,63 @@ def test_h1_h2_h4_single_pass_merge_openapi_v2_parity_and_atomic_v2(tmp_path: Pa
     assert merge.main() == 1
     assert not (out_fail / "gridfail.json").exists()
 
+
+def test_malformed_anchor_qa_reject_and_merge_strip(tmp_path: Path):
+    """QA rejects malformed `<a ...><a/>` anchors, and merge strips them cleanly if ever encountered."""
+    png = _draw_tuvi_grid(tmp_path / "m0.png", open_outer=False, diagonal=False)
+    h = hashlib.sha256(png.read_bytes()).hexdigest()
+    md_dir = tmp_path / "md"
+    md_dir.mkdir()
+    raw_bad = (
+        f"<!-- VISION_SOURCE: {png} sha256={h} -->\n"
+        "<a id='0-0' box='[0.10, 0.10, 0.90, 0.20]'></a>\nValid heading\n\n"
+        "<a id='0-1' box='[0.10, 0.25, 0.90, 0.40]'><a/>\nParagraph after malformed anchor.\n"
+    )
+    (md_dir / "page_0.md").write_text(raw_bad, encoding="utf-8")
+    manifest = {
+        "mode": "safe_pdf_metadata_only", "pdf_vision_only": True,
+        "pipeline_version": 5, "model_set": ["native-vision"], "render_dpi": 250,
+        "slice_size": 1, "soft_qa_policy": "reject", "policy_fingerprint": "fp",
+        "pages": [1], "source_basename": "malformed.pdf", "source_sha256": "src",
+        "rendered_pages": [{"source_page": 1, "page_id": 0, "png_path": str(png), "png_sha256": h}],
+    }
+    mpath = tmp_path / "manifest.json"
+    mpath.write_text(json.dumps(manifest), encoding="utf-8")
+
+    rep = qa.run_qa(md_dir, mpath)
+    assert rep["overall_status"] == "HARD_FAIL"
+    assert any("sai cú pháp đóng" in iss["detail"] for iss in rep["pages"]["0"]["hard_issues"])
+
+    # Defense-in-depth: step3_merge still parses and strips box='...' without leaking `<a/>`.
+    gmap: dict = {}
+    chunks, clean_md = merge.process_page(0, raw_bad.split("\n", 1)[1], gmap)
+    assert "<a/>" not in clean_md and "box=" not in clean_md
+    assert len(chunks) == 2
+    assert "0-1" in gmap and gmap["0-1"]["box"] is not None
+
+
+def test_pdftoppm_fallback_passes_cropbox(tmp_path: Path, monkeypatch):
+    """Fallback pdftoppm renderer MUST pass -cropbox so 2-page spread PDFs never duplicate content."""
+    import shutil
+    import fitz
+
+    if shutil.which("pdftoppm") is None:
+        return
+    pdf_path = tmp_path / "spread_crop.pdf"
+    doc = fitz.open()
+    # 1000x700 spread MediaBox cropped to left half (400x700)
+    page = doc.new_page(width=1000, height=700)
+    page.insert_text((100, 100), "LEFT PAGE")
+    page.insert_text((650, 100), "RIGHT PAGE")
+    page.set_cropbox(fitz.Rect(50, 0, 450, 700))
+    doc.save(str(pdf_path))
+    doc.close()
+
+    import agy_batch_cli as cli
+    out_png = tmp_path / "page_0.png"
+    info = cli._render_single_page_png(None, 0, out_png, 72, pdf_path=pdf_path)
+    # With -cropbox, width ~ 400 px (not 1000 px MediaBox width!)
+    assert 380 <= info["width"] <= 420, f"Expected cropped width ~400, got {info['width']}"
+    assert 680 <= info["height"] <= 720, f"Expected cropped height ~700, got {info['height']}"
+
+

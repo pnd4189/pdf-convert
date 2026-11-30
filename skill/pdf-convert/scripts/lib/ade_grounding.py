@@ -702,6 +702,8 @@ def build_landingai_v2_export(v1_payload: dict[str, Any]) -> dict[str, Any]:
                     rel_e = int(round(int(rng.get("end", r_len)) * scale))
                     a_start = max(start, min(end, start + rel_s))
                     a_end = max(a_start, min(end, start + rel_e))
+                    if a_end <= a_start:
+                        continue
                     atomic.append({
                         "box": item["box"],
                         "page": page_id + 1,
