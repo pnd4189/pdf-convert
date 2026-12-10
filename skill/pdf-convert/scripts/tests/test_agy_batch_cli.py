@@ -419,3 +419,129 @@ def test_agy_batch_cli_long_vietnamese_series_cjk_stems_scoped_output_dir_and_js
     assert "source pages (1-based, exact list): 2, 4" in prompt_txt
     assert "2..4" not in prompt_txt
 
+
+def test_agy_batch_cli_surgical_repair_1based_legacy_and_inplace_overwrite(tmp_path: Path, capsys):
+    """Surgical repair salvages healthy 1-based legacy pages, re-OCRs ONLY defective pages, and overwrites in place."""
+    pdf_path = _make_text_pdf(tmp_path / "My Book Name.pdf", 6, with_table_on={4})
+    drive_dir = tmp_path / "drive_folder"
+    prov_dir = drive_dir / "_provenance"
+    prov_dir.mkdir(parents=True)
+    broken_json = drive_dir / "My Book Name.json"
+    stale_quality = prov_dir / "My Book Name.quality.json"
+    stale_quality.write_text('{"failed_pages": [2, 4]}', encoding="utf-8")
+
+    # Build a broken 1-based Gen1 JSON:
+    # - Page 1, 3, 5 (table), 6 are healthy (Page 1 carries a degenerate [1, 1, 1, 1] box to test safe filtering)
+    # - Page 2 is anchor-only empty; Page 4 is missing from split_level!
+    def _full_prose(p1: int) -> str:
+        return "\n".join(
+            f"Clean digital paragraph line {line_i + 1} on page {p1} of 6."
+            for line_i in range(5)
+        )
+
+    legacy_payload = {
+        "metadata": {"source": "My Book Name.pdf", "total_pages": 5, "schema_version": "ade_landing_ai_v1"},
+        "split_level": [
+            {"page_number": 1, "markdown": f"<a id='1-1'></a>\n{_full_prose(1)}"},
+            {"page_number": 2, "markdown": "<a id='2-1'></a>"},
+            {"page_number": 3, "markdown": f"<a id='3-1'></a>\n{_full_prose(3)}"},
+            {
+                "page_number": 5,
+                "markdown": (
+                    "<table id='5-t1'>\n"
+                    "<tr><td id='5-c0'><a id='5-99'></a>R0C0 val</td><td id='5-c1'>R0C1 val</td><td id='5-c2'>R0C2 val</td></tr>\n"
+                    "<tr><td id='5-c3'>R1C0 val</td><td id='5-c4'>R1C1 val</td><td id='5-c5'>R1C2 val</td></tr>\n"
+                    "<tr><td id='5-c6'>R2C0 val</td><td id='5-c7'>R2C1 val</td><td id='5-c8'>R2C2 val</td></tr>\n"
+                    "</table>"
+                ),
+            },
+            {"page_number": 6, "markdown": f"<a id='6-1'></a>\n{_full_prose(6)}"},
+        ],
+        "chunk_level": [],
+        "grounding": {
+            "1-1": {"page": 1, "type": "chunkText", "box": {"left": 1, "top": 1, "right": 1, "bottom": 1}},
+            "3-1": {"page": 3, "type": "chunkText", "box": {"left": 0.1, "top": 0.1, "right": 0.85, "bottom": 0.3}},
+            "5-t1": {"page": 5, "type": "table", "box": {"left": 0.12, "top": 0.14, "right": 0.88, "bottom": 0.43}},
+            "5-99": {"page": 5, "type": "chunkText", "box": {"left": 0.12, "top": 0.14, "right": 0.35, "bottom": 0.24}},
+            "6-1": {"page": 6, "type": "chunkText", "box": {"left": 0.1, "top": 0.1, "right": 0.85, "bottom": 0.3}},
+        },
+    }
+    broken_json.write_text(json.dumps(legacy_payload, ensure_ascii=False), encoding="utf-8")
+
+    state_root = tmp_path / "repair_state"
+
+    # 1. Dry-run must pinpoint pages [2, 4] with 4 salvaged pages and 0 disk writes
+    rc, dry = _run_json([
+        "repair", "--file", str(pdf_path), "--existing-json", str(broken_json),
+        "--state-root", str(state_root), "--dry-run",
+    ], capsys)
+    assert rc == 0
+    assert dry["mode"] == "repair-dry-run"
+    assert dry["total_pages"] == 6
+    assert dry["salvaged_pages"] == 4
+    assert dry["defective_pages_1based"] == [2, 4]
+    assert not state_root.exists()
+
+    # 2. Initialize repair splitting 6p into 2 parts (3 + 3)
+    rc, planned = _run_json([
+        "repair", "--file", str(pdf_path), "--existing-json", str(broken_json),
+        "--state-root", str(state_root), "--max-pages-per-part", "3",
+    ], capsys)
+    assert rc == 0 and planned["mode"] == "repair-planned"
+    assert planned["defective_pages_1based"] == [2, 4]
+    assert planned["parts"] == 2
+
+    # 3. Run next-slice -> OCR -> commit-slice; verify ONLY pages 2 (part 1 pid 1) and 4 (part 2 pid 0) are rendered!
+    rendered_slices: list[tuple[int, str, list[int]]] = []
+    while True:
+        rc, job = _run_json(["next-slice", "--state-root", str(state_root)], capsys)
+        assert rc == 0
+        if job["status"] == "done":
+            break
+        assert job["status"] == "slice"
+        rendered_slices.append((job["part_index"], job["role"], job["page_ids"]))
+        # Write realistic prose matching the 5-line digital page so all zero-omission QA gates pass
+        manifest = json.loads(Path(job["render_manifest"]).read_text(encoding="utf-8"))
+        md_dir = Path(job["md_dir"])
+        for item in manifest["rendered_pages"]:
+            pid = int(item["page_id"])
+            global_p1 = (job["part_index"] - 1) * 3 + pid + 1
+            marker = f"<!-- VISION_SOURCE: {item['png_path']} sha256={item['png_sha256']} -->"
+            body = (
+                f"{marker}\n"
+                f"<a id='{pid}-0' box='[0.12, 0.10, 0.85, 0.30]'></a>\n"
+                f"{_full_prose(global_p1)}\n"
+            )
+            (md_dir / f"page_{pid}.md").write_text(body, encoding="utf-8")
+        rc, commit = _run_json([
+            "commit-slice", "--state-root", str(state_root),
+            "--slice-dir", job["slice_dir"], "--model-used", "gemini-4-neon-medium",
+        ], capsys)
+        assert rc == 0 and commit["status"] == "committed"
+
+    assert rendered_slices == [(1, "heavy_vision", [1]), (2, "heavy_vision", [0])]
+
+    # 4. Verify in-place overwrite as 100%-complete LandingAI Gen2 JSON + .md + _provenance/ cleanup!
+    repaired = json.loads(broken_json.read_text(encoding="utf-8"))
+    assert repaired["metadata"]["schema_version"] == "ade_landing_ai_v2_structure"
+    assert repaired["metadata"]["page_count"] == 6
+    pages = repaired["structure"]["children"]
+    assert [pg["grounding"]["page"] for pg in pages] == [1, 2, 3, 4, 5, 6]
+    assert all(len(pg["children"]) >= 1 for pg in pages)
+    tbl_nodes_p5 = [ch for ch in pages[4]["children"] if ch["type"] == "table"]
+    assert len(tbl_nodes_p5) == 1
+    assert len(pages[4]["children"]) == 1
+    assert len(tbl_nodes_p5[0]["children"]) == 9
+    assert tbl_nodes_p5[0]["grounding"]["box"] is not None
+    # Degenerate [1,1,1,1] box on page 1 must become null, not invalid coords
+    assert pages[0]["children"][0]["grounding"]["box"] is None
+    assert (drive_dir / "My Book Name.md").read_text(encoding="utf-8") == repaired["markdown"]
+    assert (drive_dir / "My Book Name.provenance.json").is_file()
+    assert (prov_dir / "My Book Name.provenance.json").is_file()
+    assert not stale_quality.exists()
+    assert "VISION_SOURCE" not in repaired["markdown"]
+
+    rc, st_end = _run_json(["status", "--state-root", str(state_root), "--json"], capsys)
+    assert rc == 0 and st_end["temp_bytes"] == 0 and st_end["health"].startswith("DONE")
+
+

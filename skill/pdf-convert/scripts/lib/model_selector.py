@@ -185,6 +185,7 @@ def resolve_models(
             "mode": "workflow_tiers",
             "quota_status": "unknown",
             "heavy_vision": {"slug": "inherit", "display_name": "Session Active Model (inherit)", "effort": heavy_effort},
+            "escalated_heavy_vision": {"slug": "inherit", "display_name": "Session Active Model (inherit)", "effort": "high"},
             "fast_vision": {"slug": "inherit" if heavy_only else "flash", "display_name": "Session Active Model (inherit)" if heavy_only else "Fast Tier (flash)", "effort": fast_effort},
             "fallback_vision": None,
             "quota_resets": None,
@@ -203,6 +204,7 @@ def resolve_models(
             "mode": "swarm_catalog",
             "quota_status": "exhausted",
             "heavy_vision": None,
+            "escalated_heavy_vision": None,
             "fast_vision": None,
             "fallback_vision": asdict(claude_ok[0]) if claude_ok else None,
             "quota_resets": earliest_reset,
@@ -246,7 +248,17 @@ def resolve_models(
             c.quota_pct if c.quota_pct is not None else 50.0,
         )
 
+    def _escalated_heavy_key(c: ModelCandidate):
+        return (
+            1 if c.provider == "gemini" else 0,
+            c.generation,
+            heavy_tier_rank.get(c.tier_class, 0.0),
+            _effort_score(c.effort, "high"),
+            c.quota_pct if c.quota_pct is not None else 50.0,
+        )
+
     heavy = (_match_override(pool, heavy_override) if heavy_override else None) or max(pool, key=_heavy_key)
+    escalated_heavy = max(pool, key=_escalated_heavy_key)
     if heavy_only:
         fast = heavy
     else:
@@ -272,6 +284,7 @@ def resolve_models(
         "mode": "swarm_catalog",
         "quota_status": q_status,
         "heavy_vision": asdict(heavy),
+        "escalated_heavy_vision": asdict(escalated_heavy),
         "fast_vision": asdict(fast),
         "fallback_vision": asdict(fallback) if fallback else None,
         "quota_resets": heavy.quota_resets or fast.quota_resets,

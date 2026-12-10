@@ -26,11 +26,13 @@ from .ade_grounding import (
     ONTOLOGY_ANY_RE,
     ONTOLOGY_PREFIX_RE,
     ONTOLOGY_SUFFIX_RE,
+    REPEATED_CHAR_RUN_RE,
     bind_chunk_lines_and_snap,
     bind_html_table_cells,
     box_iou,
     box_list_to_dict,
     build_landingai_v2_export,
+    is_corrupt_pdf_text_layer,
     iter_ontology_blocks,
     parse_normalized_box,
     parse_ontology_block,
@@ -108,6 +110,9 @@ def _extract_native_pdf_lines(
                 lines.append({"box": box, "text": text, "conf": 1.0})
 
     if total_chars < 30:
+        return [], []
+    # Reject corrupt glyph-mapped / TCVN3 embedded PDF text layers so Gemini Vision reads clean pixels.
+    if any(is_corrupt_pdf_text_layer("\n".join(ln["text"] for ln in lines))):
         return [], []
 
     # C6 hybrid PDF check: find large embedded images (>= 15% page area) lacking native text.
@@ -221,8 +226,8 @@ def _extract_ink_projection_lines(
             0,
             -1,
         )
-    # Remove tiny noise, then horizontally bridge words along each line.
-    clean = cv2.morphologyEx(masked, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3)))
+    # Remove 1px scanner salt noise while preserving crisp 2px printed glyph strokes, then bridge words along lines.
+    clean = cv2.morphologyEx(masked, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (2, 2)))
     h_bridge = cv2.morphologyEx(
         clean,
         cv2.MORPH_CLOSE,
@@ -1105,11 +1110,12 @@ def analyze_page_image(
         except Exception:
             lines = []
 
-    # C6 heavily smudged/over-inked scan fallback (e.g. tap1_p700): recover line boxes via ink projection.
+    # Pure OpenCV ink-projection line boxes (excludes chromatic stamps/diagrams) for vision-only scans & smudged pages.
     dark_ratio = float(np.mean(dark_mask > 0))
-    if len(lines) <= 3 and dark_ratio > 0.08:
-        proj_lines = _extract_ink_projection_lines(dark_mask, width, height, ruled_tables)
-        if len(proj_lines) > len(lines) + 2:
+    if (not use_ocr and not lines and dark_ratio >= 0.004) or (len(lines) <= 3 and dark_ratio > 0.08):
+        neutral_dark = np.where(chrom_mask == 0, dark_mask, 0).astype(np.uint8)
+        proj_lines = _extract_ink_projection_lines(neutral_dark, width, height, ruled_tables)
+        if len(proj_lines) > len(lines) and (not use_ocr or len(proj_lines) > len(lines) + 2):
             lines = proj_lines
             text_source = "ink_projection_fallback"
 
@@ -1128,6 +1134,7 @@ def analyze_page_image(
         "width": int(width),
         "height": int(height),
         "text_source": text_source,
+        "dark_ratio": round(dark_ratio, 5),
         "tables": tables,
         "blocks": blocks,
         "visual_blobs": visual_blobs,
@@ -1301,13 +1308,21 @@ def format_scaffold_for_prompt(scaffold: dict[str, Any]) -> str:
                     f"rowspan={mc['rowspan']} colspan={mc['colspan']} box={mc['box']}"
                 )
     blocks = scaffold.get("blocks", [])
+    include_text_hint = str(scaffold.get("text_source") or "") == "pdf_native"
     if blocks:
         out.append("Detected Text / Marginalia Regions (reading order):")
         for b in blocks[:40]:
-            preview = str(b.get("text_preview", "")).replace("\n", " ")[:60]
+            if include_text_hint:
+                preview = REPEATED_CHAR_RUN_RE.sub("", str(b.get("text_preview", "")).replace("\n", " ")).strip()[:60]
+                if preview:
+                    out.append(
+                        f"  - R{b['block_index']} ({b['type_hint']}, {b['line_count']}L): "
+                        f"box={b['box']} | hint: \"{preview}\""
+                    )
+                    continue
             out.append(
                 f"  - R{b['block_index']} ({b['type_hint']}, {b['line_count']}L): "
-                f"box={b['box']} | hint: \"{preview}\""
+                f"box={b['box']}"
             )
     blobs = scaffold.get("visual_blobs", [])
     if blobs:

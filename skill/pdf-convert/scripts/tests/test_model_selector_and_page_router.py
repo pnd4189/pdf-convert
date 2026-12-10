@@ -78,6 +78,7 @@ def test_model_selector_picks_neon_medium_and_hydrogen_low_dynamically():
     assert res["mode"] == "swarm_catalog"
     assert res["quota_status"] == "ok"
     assert res["heavy_vision"]["slug"] == "gemini-4-neon-medium"
+    assert res["escalated_heavy_vision"]["slug"] == "gemini-4-neon-high"
     assert res["fast_vision"]["slug"] == "gemini-4-hydrogen-low"
     assert res["fallback_vision"] is not None
     assert res["fallback_vision"]["slug"] not in {"gemini-4-neon-medium", "gemini-4-hydrogen-low"}

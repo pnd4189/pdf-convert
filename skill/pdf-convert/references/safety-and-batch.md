@@ -7,9 +7,10 @@ multi-book folders (`10–100+` books), FUSE/Google Drive mounts, or resuming af
 
 - `/pdf-convert` v4.0 runs **100% natively inside interactive `agy`** on your Google AI Pro / AI Ultra
   quota pool.
-- External APIs (Vertex AI, AI Studio API keys, LandingAI production calls) and headless
-  `agy -p` / `gemini -p` invocations are permanently removed (consistent with `~/.local/bin/agy`'s
-  interactive-only rule of 2026-11-17).
+- External APIs (Vertex AI, AI Studio API keys, LandingAI production calls) and `gemini -p`
+  are permanently removed. Headless `agy -p "/pdf-convert ..."` is allowed since the owner's rule
+  of 2026-12-02 (replacing the interactive-only rule of 2026-11-17) for jobs the owner assigns,
+  with `--model`, `--dangerously-skip-permissions --sandbox` and the unmodified `agy`.
 - `run-folder.sh` exposes only local deterministic helpers (`status`, `plan`, `prune`) and refuses
   headless conversion.
 
@@ -29,27 +30,22 @@ Never hardcode a model slug. At session start:
    - Returns exit code `75` with `quota_status: "exhausted"` and `quota_resets` when the entire
      Gemini pool is depleted so the orchestrator pauses cleanly.
 
-## 3. Per-Page CV Routing & Homogeneous Slicing (`scripts/lib/page_router.py`)
+## 3. Pure Gemini Vision & Per-Page Geometric CV Routing (`scripts/lib/cv_grounding.py` + `scripts/lib/page_router.py`)
 
-Before calling any model, `agy_batch_cli.py next-slice` runs `lib/cv_grounding.py` locally (`0` LLM tokens)
-and classifies each page:
-- **`heavy_vision` (currently `Gemini 4 Neon (Medium)`, `250 DPI`, `1–2` pages/slice):**
-  triggered by ANY of:
-  1. `>= 1` ruled or borderless table detected (`tables`),
-  2. diagonal overlay (`has_diagonal_overlay`) or merged cell (`rowspan > 1` / `colspan > 1`),
-  3. `>= 1` visual blob (diagram, figure, logo, red stamp/signature),
-  4. degraded/smudged scan (`text_source in {"ink_projection_fallback", "none"}`) or median
-     RapidOCR confidence `< 0.80`,
-  5. multi-column parallel text layout,
-  6. `--all-neon` flag or automatic QA-failure escalation from `fast_vision`.
-- **`fast_vision` (currently `Gemini 4 Hydrogen (Low)`, `3–4` pages/slice):**
-  clean single-column prose pages. Pure digital pages (`text_source == "pdf_native"`, 0 images/drawings)
-  use the `150 DPI` fast-path to cut image context size and latency in half.
-- **Homogeneous slices:** `group_homogeneous_slices()` never mixes `fast_vision` and `heavy_vision`
-  pages in the same slice so clean prose pages never consume `heavy_vision` quota.
-- **QA escalation:** if a `fast_vision` page fails `step2.75_qa_sweep.py`, valid sibling pages in
-  the slice are salvaged immediately and ONLY the failing page is flagged `escalated_pages` for
-  retry on `heavy_vision`.
+Before calling any model, `agy_batch_cli.py next-slice` runs `lib/cv_grounding.py` locally (`use_ocr=False`,
+**zero RapidOCR / zero external OCR calls**, `0` LLM tokens) to compute pure pixel coordinates and route pages:
+- **100% Pure Gemini Vision OCR:** Scanned/image pages and PDFs with corrupt/TCVN3 embedded fonts receive
+  pure OpenCV ink-projection bounding boxes (`ink_projection_fallback`) with NO external OCR text hints in
+  the prompt, automatically routing **100% of scanned pages, tables, diagrams, stamps, and multi-column layouts**
+  to **`heavy_vision` (`Gemini 4 Neon (Medium)`, `250 DPI`, `1–2` pages/slice)**.
+- **Automatic `Neon Medium` -> `Neon High` escalation:** If a complex diagram/table page fails QA on
+  `Neon Medium`, `next-slice` increments `heavy_attempt >= 1` so the orchestrator routes that retry to
+  `escalated_heavy_vision` (`Gemini 4 Neon (High)`).
+- **Opt-in `fast_vision` (`--allow-fast-routing`):** Clean single-column native-Unicode digital PDFs
+  (`text_source == "pdf_native"`, 0 images/drawings/tables) may opt into `150 DPI` `fast_vision`; pass
+  `--all-neon` / `--heavy-only` (recommended default) to keep every page on `Gemini 4 Neon`.
+- **Homogeneous slices & salvage:** `group_homogeneous_slices()` never mixes roles/DPIs; if any page fails
+  `step2.75_qa_sweep.py`, valid sibling pages are salvaged immediately and only failing pages retry.
 
 ## 4. `O(1)` RAM & Disk Hygiene (`scripts/agy_batch_cli.py` + `scripts/lib/part_stitcher.py`)
 
@@ -86,3 +82,22 @@ non-overlapping with `--output` and outside `brain/` because cross-conversation 
   `split-work/`) are deleted, and remaining books in the folder continue. Already-completed parts and
   promoted pages in `part-work/` are preserved so `--retry-failed` resumes directly at the failed
   page(s) instead of re-OCR-ing the whole book (pass `mark-failed --purge` to wipe `part-work/`).
+
+## 6. Zero-Omission QA Hard-Gates & Surgical Repair (`agy_batch_cli.py repair`)
+
+- **Strict 100% page parity & zero-omission QA (`step2.75_qa_sweep.py` + `part_stitcher.py`):**
+  Every promoted page must pass deterministic hard-gates blocking:
+  1. `FALSE_BLANK_PAGE`: `<!-- TRANG TRỐNG - ĐÃ XÁC MINH -->` emitted on a page where `cv_grounding` detected reliable text lines, ink bands, or a multi-cell ruled table.
+  2. `MODEL_THOUGHT_LEAK`: leaked internal model chain-of-thought or system-prompt text (`>thought`, `.ểm-thought`, `CRITICAL INSTRUCTION`, `I have received the image...`).
+  3. `EMPTY_PAGE_CONTENT`: anchor-only empty pages with 0 visible body/table text and 0 visual ontology blocks.
+  4. `OMITTED_SHORT_PAGE_TEXT`, `TRUNCATED_PAGE_TEXT`, and `OMITTED_BOTTOM_SECTION`: significant body or bottom-third truncation relative to the CV scaffold's reliable lines.
+  5. `MISSING_RULED_TABLE`: multi-cell ruled tables (`>= 6` cells) detected by CV but omitted from HTML `<table>` output.
+  6. Final single-part promote and multi-part `stitch_part_artifacts` enforce exact `total_pages == total_source_pages` (100% page parity, never silently passing 95% partial books).
+- **Surgical page-level repair (`agy_batch_cli.py repair`):**
+  Given `--file <source.pdf>` and `--existing-json <broken.json ...>` (Gen1 0-based/1-based,
+  multi-part `[phần 1-M].json`, or Gen2 `structure`), `lib/page_repair.py` audits every page
+  against the source PDF, salvages all healthy pages into `part-work/` with collision-free
+  canonical IDs and validated bounding boxes (`0` LLM tokens), escalates ONLY defective/missing
+  pages to `heavy_vision` (250 DPI), and splices/overwrites `--overwrite-target` atomically as
+  LandingAI Gen2 `.json` + `.md` + `.provenance.json` (updating `_provenance/` sidecars and
+  removing stale `.quality.json` when `_provenance/` exists).

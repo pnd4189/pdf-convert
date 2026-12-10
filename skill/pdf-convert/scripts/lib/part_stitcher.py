@@ -410,11 +410,10 @@ def stitch_part_artifacts(
                     os.fsync(raw_md_handle.fileno())
                     raw_md_handle.close()
 
-            min_required = int(total_source_pages * COVERAGE_FLOOR)
-            if total_source_pages > 0 and total_pages < min_required:
+            if total_source_pages > 0 and total_pages != total_source_pages:
                 raise StitchError(
                     f"stitched coverage too low: {total_pages}/{total_source_pages} pages "
-                    f"(minimum required: {min_required})"
+                    f"(exact {total_source_pages} pages required)"
                 )
 
             metadata = {
@@ -511,11 +510,14 @@ def stitch_part_artifacts(
         os.replace(prov_temp, provenance_path)
         prov_temp = None
 
-        dir_fd = os.open(output_dir, os.O_DIRECTORY)
         try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
+            dir_fd = os.open(output_dir, os.O_DIRECTORY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
 
         return {
             "output_json": str(output_json),

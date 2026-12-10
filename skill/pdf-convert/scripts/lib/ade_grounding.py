@@ -69,6 +69,66 @@ _CHART_HINT_RE = re.compile(
 
 MAX_TABLE_SPAN = 200
 
+THOUGHT_LEAK_RE = re.compile(
+    r"(?:"
+    r"(?:^|\n|\.\d+|\.[a-zà-ỹ]{1,4}-)\s*>?\s*thought\b"
+    r"|CRITICAL\s+INSTRUCTION\s+\d+"
+    r"|I\s+have\s+received\s+the\s+image\.?\s+Now\s+I\s+need"
+    r"|Let'?s\s+analyze\s+the\s+image\s+(?:carefully|first|and\s+extract)"
+    r"|extracting\s+visually\s+grounded\s+markdown"
+    r"|Here\s+is\s+the\s+(?:verbatim|visually\s+grounded|extracted)\s+(?:ADE\s+)?markdown"
+    r")",
+    re.IGNORECASE,
+)
+
+WATERMARK_URL_LINE_RE = re.compile(
+    r"(?:https?://|www\.|\b[a-z0-9-]+\.(?:com|net|org|vn|info|edu)\b)",
+    re.IGNORECASE,
+)
+
+# Repeated Table-of-Contents dot/dash leader runs that vanish when converted to HTML tables.
+LEADER_PUNCT_RE = re.compile(r"[\.\·…_\-=—–]{3,}")
+# Decorative repeated ASCII border runs (e.g. `TTTTTTTTTTTTTTTT`) in legacy PDF text layers.
+REPEATED_CHAR_RUN_RE = re.compile(r"(.)\1{7,}")
+WATERMARK_BANNER_RE = re.compile(
+    r"(?:tài\s+liệu\s+miễn\s+phí\s+cung\s+cấp\s+cho\s+cộng\s+đồng[^\n]*|"
+    r"khosachquy\.com|metaisach\.com|tuvilyso\.org|vietlyso\.com|xuangiao\.com|sachdongyduoc)",
+    re.IGNORECASE,
+)
+PDF_MOJIBAKE_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\u0900-\u0fff]")
+PDF_TCVN3_MOJIBAKE_RE = re.compile(r"[®¸¹ª«¬µ¶·º»¼½¾]")
+
+
+def is_corrupt_pdf_text_layer(text: str) -> tuple[bool, bool]:
+    """Return (is_ctrl_or_glyph_mojibake, is_legacy_tcvn3) for embedded PDF text."""
+    if not text:
+        return False, False
+    n = len(text)
+    is_ctrl = len(PDF_MOJIBAKE_CTRL_RE.findall(text)) > max(3, int(n * 0.01))
+    is_tcvn = len(PDF_TCVN3_MOJIBAKE_RE.findall(text)) > max(8, int(n * 0.02))
+    return is_ctrl, is_tcvn
+
+
+_HTML_COMMENT_STRIP_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_ONTOLOGY_STRIP_RE = re.compile(r"<::[\s\S]*?::>")
+_FIGURE_TAG_STRIP_RE = re.compile(r"<figure\b[^>]*>[\s\S]*?</figure>", re.IGNORECASE)
+_HTML_TAG_STRIP_RE = re.compile(r"<[^>]+>")
+_MD_NOISE_STRIP_RE = re.compile(r"[#*_`~>|—–\-\s]+")
+
+
+def extract_visible_body_chars(content: str) -> int:
+    """Count visible non-whitespace body/table characters, ignoring anchors, comments, leaders, and ontology tags."""
+    if not content:
+        return 0
+    cleaned = _HTML_COMMENT_STRIP_RE.sub("", content)
+    cleaned = _ONTOLOGY_STRIP_RE.sub("", cleaned)
+    cleaned = _FIGURE_TAG_STRIP_RE.sub("", cleaned)
+    cleaned = _HTML_TAG_STRIP_RE.sub("", cleaned)
+    cleaned = LEADER_PUNCT_RE.sub("", cleaned)
+    cleaned = REPEATED_CHAR_RUN_RE.sub("", cleaned)
+    cleaned = _MD_NOISE_STRIP_RE.sub("", cleaned)
+    return len(cleaned)
+
 
 def round_box(box: list[float], digits: int = 5) -> list[float]:
     return [round(max(0.0, min(1.0, float(v))), digits) for v in box]

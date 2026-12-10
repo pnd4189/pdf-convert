@@ -1,0 +1,737 @@
+"""Surgical page-level audit and salvage rehydration for `/pdf-convert --repair`.
+
+Inspects an existing ADE JSON (LandingAI Gen2 `structure`, Gen1 0-based or 1-based
+`split_level`, or multi-part `[phần 1-M].json` series) against its source PDF so
+healthy pages are salvaged with 0 LLM tokens and ONLY defective/missing pages are
+queued for `heavy_vision` re-OCR and spliced back into a 100%-complete Gen2 output.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from statistics import median
+import unicodedata
+from pathlib import Path
+from typing import Any
+
+from .ade_grounding import (
+    LEADER_PUNCT_RE,
+    REPEATED_CHAR_RUN_RE,
+    THOUGHT_LEAK_RE,
+    WATERMARK_BANNER_RE,
+    WATERMARK_URL_LINE_RE,
+    _norm_tokens,
+    extract_visible_body_chars,
+    is_corrupt_pdf_text_layer,
+    iter_ontology_blocks,
+    parse_normalized_box,
+    round_box,
+)
+
+_PART_STEM_RE = re.compile(r"^(.*?)\s*\[phần\s+(\d+)-(\d+)\]$", re.IGNORECASE)
+_VISION_SOURCE_RE = re.compile(
+    r"<!--\s*VISION_SOURCE\s*:\s*.*?-->\s*",
+    re.IGNORECASE | re.DOTALL,
+)
+_QA_WARNING_RE = re.compile(r"<!--\s*QA_WARNING\s*:.*?-->\s*", re.IGNORECASE | re.DOTALL)
+_BLANK_PAGE_RE = re.compile(r"<!--\s*TRANG TRỐNG\s*-\s*ĐÃ XÁC MINH\s*-->")
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_MD_TABLE_RE = re.compile(r"\|[\s-]*-{3,}[\s-]*\|")
+_TABLE_HTML_RE = re.compile(r"<table(?=[\s/>])[^>]*>", re.IGNORECASE)
+_TABLE_ID_RE = re.compile(r"<table(?=[\s/>])[^>]*\s+id\s*=\s*['\"][^'\"]+['\"][^>]*>", re.IGNORECASE)
+_TD_TAG_RE = re.compile(r"<t[dh](?=[\s/>])[^>]*>", re.IGNORECASE)
+_TD_WITH_ID_RE = re.compile(r"<t[dh](?=[\s/>])[^>]*\s+id\s*=\s*['\"][^'\"]+['\"][^>]*>", re.IGNORECASE)
+_ANCHOR_RE = re.compile(
+    r"""<a\s+id\s*=\s*['"]([^'"]+)['"]\s*(?:box\s*=\s*['"]([^'"]+)['"])?\s*(?:>\s*</?a\s*/?>|/>)""",
+    re.IGNORECASE,
+)
+_ID_ATTR_RE = re.compile(r"""(\s+id\s*=\s*)(['"])[^'"]*\2""", re.IGNORECASE)
+_GEN2_FIGURE_RE = re.compile(
+    r"""^\s*<figure(?:\s+type\s*=\s*['"]([^'"]+)['"])?\s*>\s*(?:<description>)?([\s\S]*?)(?:</description>)?\s*</figure>\s*$""",
+    re.IGNORECASE,
+)
+_TABLE_BLOCK_RE = re.compile(
+    r"""(<a\s+id\s*=\s*['"][^'"]+['"][^>]*>\s*</?a\s*/?>\s*)?(<table\b[\s\S]*?</table>)""",
+    re.IGNORECASE,
+)
+_TABLE_TAG_ID_VAL_RE = re.compile(
+    r"""<table(?=[\s/>])[^>]*\s+id\s*=\s*['"]([^'"]+)['"]""",
+    re.IGNORECASE,
+)
+
+
+def resolve_existing_json_inputs(paths: list[Path]) -> tuple[list[Path], Path]:
+    """Resolve existing JSON path(s), auto-discovering sibling `[phần k-M].json` parts."""
+    if not paths:
+        raise ValueError("at least one --existing-json path is required")
+    resolved = [Path(p).expanduser().resolve(strict=True) for p in paths]
+    for p in resolved:
+        if not p.is_file() or p.suffix.lower() != ".json":
+            raise ValueError(f"existing JSON is not a .json file: {p}")
+
+    if len(resolved) == 1:
+        m = _PART_STEM_RE.match(resolved[0].stem)
+        if m:
+            base = m.group(1).strip()
+            total_m = int(m.group(3))
+            folder = resolved[0].parent
+            discovered: list[Path] = []
+            for k in range(1, total_m + 1):
+                cand = folder / f"{base} [phần {k}-{total_m}].json"
+                if cand.is_file():
+                    discovered.append(cand.resolve())
+            if discovered:
+                return discovered, folder / f"{base}.json"
+        return resolved, resolved[0]
+
+    m0 = _PART_STEM_RE.match(resolved[0].stem)
+    default_target = (resolved[0].parent / f"{m0.group(1).strip()}.json") if m0 else resolved[0]
+    return resolved, default_target
+
+
+def _valid_box_from_entry(entry: dict[str, Any] | None) -> list[float] | None:
+    """Validate bbox/box dict from Gen1 or Gen2 grounding and reject degenerate zero-area boxes."""
+    if not isinstance(entry, dict):
+        return None
+    raw_list: list[Any] | None = None
+    bbox = entry.get("bbox")
+    if isinstance(bbox, list) and len(bbox) == 4:
+        raw_list = bbox
+    else:
+        box = entry.get("box")
+        if isinstance(box, dict):
+            if all(k in box for k in ("left", "top", "right", "bottom")):
+                raw_list = [box["left"], box["top"], box["right"], box["bottom"]]
+            elif all(k in box for k in ("xmin", "ymin", "xmax", "ymax")):
+                raw_list = [box["xmin"], box["ymin"], box["xmax"], box["ymax"]]
+        elif isinstance(box, list) and len(box) == 4:
+            raw_list = box
+    if not raw_list or any(v is None for v in raw_list):
+        return None
+    parsed = parse_normalized_box(f"[{raw_list[0]}, {raw_list[1]}, {raw_list[2]}, {raw_list[3]}]")
+    return round_box(parsed) if parsed is not None else None
+
+
+def _pdf_page_tokens(pdf_doc: Any, pid: int, total_source_pages: int) -> set[str]:
+    if pdf_doc is None or not (0 <= pid < total_source_pages):
+        return set()
+    try:
+        return _norm_tokens(pdf_doc.load_page(pid).get_text("text"))
+    except Exception:
+        return set()
+
+
+def _detect_gen1_index_base(
+    splits: list[dict[str, Any]],
+    g_map: dict[str, Any],
+    remaining_expected: int,
+    pdf_doc: Any,
+    cum_offset: int,
+    total_source_pages: int,
+) -> int:
+    """Deterministically detect whether Gen1 `split_level.page_number` is 0-based or 1-based."""
+    pnums = [
+        int(sp["page_number"])
+        for sp in splits
+        if isinstance(sp, dict) and str(sp.get("page_number", "")).lstrip("-").isdigit()
+    ]
+    if not pnums:
+        return 0
+    if 0 in pnums:
+        return 0
+    if max(pnums) >= remaining_expected:
+        return 1
+
+    # Ambiguous case (`0` absent and `max < remaining_expected`, e.g. missing last page):
+    # compare native PDF text overlap across up to 8 non-empty pages.
+    votes_1 = 0
+    votes_0 = 0
+    checked = 0
+    for sp in splits:
+        if checked >= 8:
+            break
+        if not isinstance(sp, dict) or not str(sp.get("page_number", "")).lstrip("-").isdigit():
+            continue
+        md = str(sp.get("markdown") or "")
+        if len(md) < 60:
+            continue
+        md_toks = _norm_tokens(md)
+        if len(md_toks) < 6:
+            continue
+        p = int(sp["page_number"])
+        tok_1 = _pdf_page_tokens(pdf_doc, cum_offset + p - 1, total_source_pages)
+        tok_0 = _pdf_page_tokens(pdf_doc, cum_offset + p, total_source_pages)
+        if len(tok_1) < 10 and len(tok_0) < 10:
+            continue
+        checked += 1
+        s1 = len(md_toks & tok_1)
+        s0 = len(md_toks & tok_0)
+        if s1 > s0:
+            votes_1 += 1
+        elif s0 > s1:
+            votes_0 += 1
+    if votes_1 != votes_0:
+        return 1 if votes_1 > votes_0 else 0
+
+    # Pure raster fallback: v3/v4 0-based `step3_merge` always writes `bbox` in grounding.
+    sample_vals = list(g_map.values())[:20] if isinstance(g_map, dict) else []
+    if any(isinstance(v, dict) and "bbox" in v for v in sample_vals):
+        return 0
+    return 1
+
+
+def load_existing_pages(
+    json_paths: list[Path],
+    total_source_pages: int,
+    pdf_doc: Any,
+) -> dict[int, dict[str, Any]]:
+    """Load pages from one or more Gen1/Gen2 JSON artifacts indexed by zero-based `global_pid`."""
+    existing: dict[int, dict[str, Any]] = {}
+    cum_offset = 0
+
+    for jp in json_paths:
+        data = json.loads(jp.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError(f"existing JSON is not a JSON object: {jp}")
+
+        structure = data.get("structure")
+        if isinstance(structure, dict) and isinstance(structure.get("children"), list):
+            full_md = str(data.get("markdown") or "")
+            page_nodes = [pg for pg in structure["children"] if isinstance(pg, dict)]
+            p1s = [int((pg.get("grounding") or {}).get("page", 0)) for pg in page_nodes]
+            offset_here = 0 if (cum_offset > 0 and p1s and min(p1s) > cum_offset) else cum_offset
+            for pg in page_nodes:
+                g = pg.get("grounding") or {}
+                p1 = int(g.get("page", 0))
+                if p1 < 1:
+                    continue
+                global_pid = offset_here + (p1 - 1)
+                if not (0 <= global_pid < total_source_pages):
+                    continue
+                rng = g.get("range") or {}
+                p_start = int(rng.get("start", 0))
+                p_end = int(rng.get("end", 0))
+                raw_slice = full_md[p_start:p_end] if 0 <= p_start <= p_end <= len(full_md) else ""
+                blocks: list[dict[str, Any]] = []
+                for ch in pg.get("children") or []:
+                    if not isinstance(ch, dict):
+                        continue
+                    cg = ch.get("grounding") or {}
+                    cr = cg.get("range") or {}
+                    cs, ce = int(cr.get("start", 0)), int(cr.get("end", 0))
+                    ctext = full_md[cs:ce] if 0 <= cs <= ce <= len(full_md) else ""
+                    cells: list[dict[str, Any]] = []
+                    for cell in ch.get("children") or []:
+                        if isinstance(cell, dict) and cell.get("type") == "table_cell":
+                            cbox = _valid_box_from_entry(cell.get("grounding"))
+                            if cbox is not None:
+                                cells.append({
+                                    "row": int(cell.get("row", 0)),
+                                    "col": int(cell.get("col", 0)),
+                                    "rowspan": int(cell.get("rowspan", 1)),
+                                    "colspan": int(cell.get("colspan", 1)),
+                                    "box": cbox,
+                                })
+                    atomic_lines: list[dict[str, Any]] = []
+                    for ag in ch.get("atomic_grounding") or []:
+                        if not isinstance(ag, dict):
+                            continue
+                        abox = _valid_box_from_entry(ag)
+                        if abox is not None:
+                            ar = ag.get("range") or {}
+                            as_, ae_ = int(ar.get("start", 0)), int(ar.get("end", 0))
+                            atext = full_md[as_:ae_] if 0 <= as_ <= ae_ <= len(full_md) else ""
+                            atomic_lines.append({"box": abox, "text": atext, "conf": 1.0})
+                    blocks.append({
+                        "type": str(ch.get("type") or "text"),
+                        "box": _valid_box_from_entry(cg),
+                        "text": ctext,
+                        "cells": cells,
+                        "atomic": atomic_lines,
+                    })
+                existing[global_pid] = {
+                    "is_gen2": True,
+                    "raw_md": raw_slice,
+                    "blocks": blocks,
+                    "grounding": {},
+                }
+            cum_offset += len(page_nodes)
+            continue
+
+        splits = data.get("split_level")
+        if isinstance(splits, list):
+            g_map = data.get("grounding") or data.get("grounding_map") or {}
+            if not isinstance(g_map, dict):
+                g_map = {}
+            pnums = [
+                int(sp["page_number"])
+                for sp in splits
+                if isinstance(sp, dict) and str(sp.get("page_number", "")).lstrip("-").isdigit()
+            ]
+            if not pnums:
+                continue
+            if cum_offset > 0 and min(pnums) >= cum_offset:
+                offset_here = 0
+                if min(pnums) == cum_offset:
+                    base = 0
+                elif min(pnums) == cum_offset + 1:
+                    base = 1
+                else:
+                    base = _detect_gen1_index_base(
+                        splits, g_map, total_source_pages, pdf_doc, 0, total_source_pages
+                    )
+            else:
+                offset_here = cum_offset
+                rem_expected = max(1, total_source_pages - cum_offset)
+                base = _detect_gen1_index_base(
+                    splits, g_map, rem_expected, pdf_doc, cum_offset, total_source_pages
+                )
+            cells_by_chunk: dict[str, list[dict[str, Any]]] = {}
+            for g_entry in g_map.values():
+                if not isinstance(g_entry, dict) or g_entry.get("type") != "tableCell":
+                    continue
+                pos = g_entry.get("position")
+                if not isinstance(pos, dict):
+                    continue
+                cid = str(pos.get("chunk_id") or "")
+                if not cid:
+                    continue
+                cbox = _valid_box_from_entry(g_entry)
+                if cbox is not None:
+                    cells_by_chunk.setdefault(cid, []).append({
+                        "row": int(pos.get("row", 0)),
+                        "col": int(pos.get("col", 0)),
+                        "rowspan": int(pos.get("rowspan", 1)),
+                        "colspan": int(pos.get("colspan", 1)),
+                        "box": cbox,
+                    })
+            for sp in splits:
+                if not isinstance(sp, dict) or not str(sp.get("page_number", "")).lstrip("-").isdigit():
+                    continue
+                raw_pnum = int(sp["page_number"])
+                global_pid = offset_here + (raw_pnum - base)
+                if not (0 <= global_pid < total_source_pages):
+                    continue
+                existing[global_pid] = {
+                    "is_gen2": False,
+                    "raw_md": str(sp.get("markdown") or ""),
+                    "blocks": None,
+                    "grounding": g_map,
+                    "cells_by_chunk": cells_by_chunk,
+                    "raw_pnum": raw_pnum,
+                }
+            part_span = max(
+                len(splits),
+                (max(pnums) - base + 1) if offset_here == cum_offset else (max(pnums) - base + 1 - cum_offset),
+            )
+            cum_offset += max(0, part_span)
+            continue
+
+        raise ValueError(f"unsupported ADE JSON schema (missing structure and split_level): {jp}")
+
+    return existing
+
+
+def _nfc_and_cjk_tokens(text: str) -> list[str]:
+    norm = unicodedata.normalize("NFC", text).lower()
+    return re.findall(r"[a-zà-ỹ]{2,}", norm) + re.findall(r"[\u4e00-\u9fff]", norm)
+
+
+def _clean_native_pdf_text(raw_text: str) -> tuple[str, int, bool, bool]:
+    """Return (cleaned_text, char_count, is_ctrl_mojibake, is_tcvn3) stripping watermarks/leaders/border spam."""
+    is_ctrl, is_tcvn = is_corrupt_pdf_text_layer(raw_text)
+    if is_ctrl:
+        return "", 0, True, is_tcvn
+    kept: list[str] = []
+    for line in raw_text.splitlines():
+        ln_nfc = unicodedata.normalize("NFC", line)
+        if WATERMARK_URL_LINE_RE.search(ln_nfc) or WATERMARK_BANNER_RE.search(ln_nfc):
+            continue
+        cleaned_ln = REPEATED_CHAR_RUN_RE.sub("", LEADER_PUNCT_RE.sub("", ln_nfc))
+        kept.append(cleaned_ln)
+    joined = "\n".join(kept)
+    return joined, len(re.sub(r"\s+", "", joined)), False, is_tcvn
+
+
+def _page_ink_stats(pdf_page: Any) -> tuple[float, int]:
+    """Fast 36-DPI inner-margin grayscale ink density + horizontal text-line band count (< 1.5 ms/page)."""
+    import fitz
+
+    pix = pdf_page.get_pixmap(matrix=fitz.Matrix(0.5, 0.5), colorspace=fitz.csGRAY, alpha=False)
+    try:
+        w, h = int(pix.width), int(pix.height)
+        if w < 10 or h < 10:
+            return 0.0, 0
+        x0, x1 = int(w * 0.06), max(int(w * 0.06) + 1, int(w * 0.94))
+        y0, y1 = int(h * 0.06), max(int(h * 0.06) + 1, int(h * 0.92))
+        samples = pix.samples
+        try:
+            import numpy as np
+
+            arr = np.frombuffer(samples, dtype=np.uint8).reshape((h, w))
+            inner = arr[y0:y1, x0:x1] < 200
+            dark_ratio = float(inner.mean())
+            row_dark = inner.mean(axis=1) > 0.015
+            bands = int(np.sum(row_dark & ~np.concatenate(([False], row_dark[:-1]))))
+            return dark_ratio, bands
+        except ImportError:
+            dark = 0
+            row_w = x1 - x0
+            total = (y1 - y0) * row_w
+            mv = memoryview(samples)
+            bands = 0
+            prev_active = False
+            thresh = max(1, int(row_w * 0.015))
+            for yy in range(y0, y1):
+                row_off = yy * w
+                row_dark_px = 0
+                for xx in range(x0, x1):
+                    if mv[row_off + xx] < 200:
+                        row_dark_px += 1
+                dark += row_dark_px
+                active = row_dark_px > thresh
+                if active and not prev_active:
+                    bands += 1
+                prev_active = active
+            return dark / max(1, total), bands
+    finally:
+        del pix
+
+
+def audit_existing_pages(
+    existing_by_pid: dict[int, dict[str, Any]],
+    pdf_doc: Any,
+    total_source_pages: int,
+) -> dict[str, Any]:
+    """Audit every source page (0..N-1) against the existing JSON using pure geometry + native Unicode checks."""
+    salvaged_pids: list[int] = []
+    defective_pids: list[int] = []
+    defects_by_page_1based: dict[int, str] = {}
+    defect_counts: dict[str, int] = {}
+
+    def _flag(pid: int, reason: str) -> None:
+        defective_pids.append(pid)
+        defects_by_page_1based[pid + 1] = reason
+        defect_counts[reason] = defect_counts.get(reason, 0) + 1
+
+    scan_densities: list[float] = []
+    scan_candidates: list[tuple[int, int, bool, bool, bool]] = []
+    scan_step = max(1, total_source_pages // 35)
+
+    for global_pid in range(total_source_pages):
+        rec = existing_by_pid.get(global_pid)
+        if rec is None:
+            _flag(global_pid, "missing_page")
+            continue
+
+        raw_md = unicodedata.normalize("NFC", str(rec.get("raw_md") or ""))
+        if "missing_due_to_step2_failure" in raw_md or _QA_WARNING_RE.search(raw_md):
+            _flag(global_pid, "step2_failure")
+            continue
+        if THOUGHT_LEAK_RE.search(raw_md):
+            _flag(global_pid, "thought_leak")
+            continue
+
+        has_md_table = bool(_MD_TABLE_RE.search(raw_md))
+        n_tbl = len(_TABLE_HTML_RE.findall(raw_md))
+        n_tbl_id = len(_TABLE_ID_RE.findall(raw_md))
+        n_td = len(_TD_TAG_RE.findall(raw_md))
+        n_td_id = len(_TD_WITH_ID_RE.findall(raw_md))
+        if has_md_table or (n_tbl > n_tbl_id) or (n_td > n_td_id):
+            _flag(global_pid, "ungrounded_table")
+            continue
+
+        pdf_page = pdf_doc.load_page(global_pid)
+        raw_pdf_text = pdf_page.get_text("text") or ""
+        cleaned_pdf_text, pdf_native_chars, is_ctrl_mojibake, is_tcvn3 = _clean_native_pdf_text(raw_pdf_text)
+
+        md_no_wm = REPEATED_CHAR_RUN_RE.sub(
+            "", WATERMARK_BANNER_RE.sub("", WATERMARK_URL_LINE_RE.sub("", raw_md))
+        )
+        visible_body_chars = extract_visible_body_chars(md_no_wm)
+        has_html_table = n_tbl > 0
+        if rec.get("is_gen2"):
+            blocks = rec.get("blocks") or []
+            block_types = {str(b.get("type") or "") for b in blocks}
+            has_non_margin_ontology = bool(
+                block_types & {"figure", "logo", "attestation", "scan_code", "card"}
+            )
+            has_figure_ontology = "figure" in block_types
+        else:
+            onts = iter_ontology_blocks(raw_md)
+            ont_kinds = {kind for kind, _ in onts}
+            has_non_margin_ontology = bool(
+                ont_kinds & {"figure", "diagram", "logo", "attestation", "scan_code", "card"}
+            )
+            has_figure_ontology = bool(ont_kinds & {"figure", "diagram"})
+
+        if pdf_native_chars >= 30 and not is_ctrl_mojibake:
+            if visible_body_chars == 0 and not has_non_margin_ontology:
+                _flag(global_pid, "empty_page")
+                continue
+            if not has_figure_ontology:
+                if visible_body_chars < max(15, int(pdf_native_chars * 0.52)):
+                    _flag(global_pid, "truncated_text")
+                    continue
+                if not is_tcvn3 and visible_body_chars < int(pdf_native_chars * 0.75):
+                    ptoks = _nfc_and_cjk_tokens(cleaned_pdf_text)
+                    if len(ptoks) >= 40:
+                        mtoks = set(_nfc_and_cjk_tokens(md_no_wm))
+                        tail = ptoks[-max(7, len(ptoks) // 5):]
+                        if (sum(1 for t in tail if t in mtoks) / len(tail)) < 0.20:
+                            _flag(global_pid, "dropped_bottom_text")
+                            continue
+            salvaged_pids.append(global_pid)
+            continue
+
+        # Scanned / corrupt-font / blank page path (pure pixel geometry, zero external OCR)
+        if visible_body_chars >= 120 and not has_figure_ontology and not has_html_table:
+            if len(scan_densities) < 35 and (global_pid % scan_step == 0):
+                dr_s, _ = _page_ink_stats(pdf_page)
+                if dr_s >= 0.020:
+                    scan_densities.append(visible_body_chars / dr_s)
+        if not has_figure_ontology and (visible_body_chars == 0 or (not has_html_table and visible_body_chars < 380)):
+            scan_candidates.append(
+                (global_pid, visible_body_chars, has_non_margin_ontology, has_figure_ontology, has_html_table)
+            )
+        else:
+            salvaged_pids.append(global_pid)
+
+    med_chars_per_ink = float(median(scan_densities)) if len(scan_densities) >= 5 else None
+    for global_pid, vis_chars, has_non_margin_ont, _has_fig, has_tbl in scan_candidates:
+        pdf_page = pdf_doc.load_page(global_pid)
+        dark_ink, ink_bands = _page_ink_stats(pdf_page)
+        if vis_chars == 0 and not has_non_margin_ont:
+            if dark_ink >= 0.004 or ink_bands >= 2:
+                _flag(global_pid, "empty_page")
+                continue
+        elif not has_tbl:
+            if ink_bands >= 6 and dark_ink >= 0.025 and vis_chars < 55:
+                _flag(global_pid, "truncated_scan")
+                continue
+            if (
+                med_chars_per_ink is not None
+                and ink_bands >= 10
+                and dark_ink >= 0.040
+                and (vis_chars / dark_ink) < 0.36 * med_chars_per_ink
+            ):
+                _flag(global_pid, "truncated_scan")
+                continue
+        salvaged_pids.append(global_pid)
+
+    salvaged_pids.sort()
+    defective_pids.sort()
+    return {
+        "total_pages": total_source_pages,
+        "salvaged_pids": salvaged_pids,
+        "defective_pids": defective_pids,
+        "defects_by_page_1based": defects_by_page_1based,
+        "defect_counts": defect_counts,
+    }
+
+
+def _rewrite_table_and_cell_ids(html_text: str, local_pid: int, counters: dict[str, int]) -> str:
+    """Assign unique collision-free `{local_pid}-t*` and `{local_pid}-c*` IDs to tables and cells."""
+
+    def _set_tag_id(tag_str: str, new_id: str) -> str:
+        if _ID_ATTR_RE.search(tag_str):
+            return _ID_ATTR_RE.sub(rf"\1'{new_id}'", tag_str, count=1)
+        return re.sub(r"^(<[a-zA-Z0-9]+)", rf"\1 id='{new_id}'", tag_str, count=1)
+
+    def _repl_table(m: re.Match[str]) -> str:
+        tid = f"{local_pid}-t{counters['t']}"
+        counters["t"] += 1
+        return _set_tag_id(m.group(0), tid)
+
+    def _repl_td(m: re.Match[str]) -> str:
+        cid = f"{local_pid}-c{counters['c']}"
+        counters["c"] += 1
+        return _set_tag_id(m.group(0), cid)
+
+    out = _TABLE_HTML_RE.sub(_repl_table, html_text)
+    out = _TD_TAG_RE.sub(_repl_td, out)
+    return out
+
+
+def rehydrate_salvaged_page(
+    rec: dict[str, Any],
+    local_pid: int,
+) -> tuple[str, dict[str, Any] | None]:
+    """Rebuild canonical page markdown (without VISION_SOURCE) + optional synthetic CV scaffold."""
+    counters = {"a": 0, "t": 0, "c": 0}
+    synth_tables: list[dict[str, Any]] = []
+    synth_lines: list[dict[str, Any]] = []
+
+    if rec.get("is_gen2"):
+        blocks = rec.get("blocks") or []
+        if not blocks:
+            return "<!-- TRANG TRỐNG - ĐÃ XÁC MINH -->\n", None
+        parts: list[str] = []
+        for blk in blocks:
+            b_type = str(blk.get("type") or "text")
+            b_box = blk.get("box")
+            b_text = str(blk.get("text") or "").strip()
+            if not b_text:
+                continue
+            aid = f"{local_pid}-{counters['a']}"
+            counters["a"] += 1
+            box_attr = f" box='[{b_box[0]}, {b_box[1]}, {b_box[2]}, {b_box[3]}]'" if b_box else ""
+
+            if b_type == "figure":
+                fm = _GEN2_FIGURE_RE.match(b_text)
+                if fm:
+                    subtype = (fm.group(1) or "").strip()
+                    desc = fm.group(2).strip()
+                    rendered = f"<:: [{subtype}] {desc} : figure ::>" if subtype else f"<:: {desc} : figure ::>"
+                else:
+                    rendered = f"<:: {b_text} : figure ::>"
+            elif b_type in {"marginalia", "logo", "attestation", "scan_code", "card"}:
+                rendered = f"<:: {b_text} : {b_type} ::>"
+            elif b_type == "table":
+                rendered = _rewrite_table_and_cell_ids(b_text, local_pid, counters)
+                if b_box and blk.get("cells"):
+                    synth_tables.append({
+                        "box": b_box,
+                        "grid_type": "ruled",
+                        "cells": blk["cells"],
+                    })
+            else:
+                rendered = b_text
+
+            for ag in blk.get("atomic") or []:
+                if ag.get("box"):
+                    synth_lines.append(ag)
+            parts.append(f"<a id='{aid}'{box_attr}></a>\n{rendered}")
+
+        if not parts:
+            return "<!-- TRANG TRỐNG - ĐÃ XÁC MINH -->\n", None
+        scaf = (
+            {
+                "page_id": local_pid,
+                "text_source": "salvaged",
+                "tables": synth_tables,
+                "lines": synth_lines,
+                "blocks": [],
+                "visual_blobs": [],
+            }
+            if (synth_tables or synth_lines)
+            else None
+        )
+        return "\n\n".join(parts) + "\n", scaf
+
+    # Gen1 (`split_level` + `grounding`)
+    cleaned = _VISION_SOURCE_RE.sub("", str(rec.get("raw_md") or ""))
+    cleaned = _QA_WARNING_RE.sub("", cleaned)
+    if _BLANK_PAGE_RE.search(cleaned) or not _HTML_COMMENT_RE.sub("", cleaned).strip():
+        return "<!-- TRANG TRỐNG - ĐÃ XÁC MINH -->\n", None
+
+    g_map = rec.get("grounding") or {}
+    tbl_wrap_seq = 0
+
+    def _normalize_legacy_table_anchors(m: re.Match[str]) -> str:
+        nonlocal tbl_wrap_seq
+        lead_anchor = m.group(1) or ""
+        table_block = m.group(2)
+
+        boxes: list[list[float]] = []
+        t_id_match = _TABLE_TAG_ID_VAL_RE.search(table_block)
+        if t_id_match and isinstance(g_map, dict):
+            tb = _valid_box_from_entry(g_map.get(t_id_match.group(1)))
+            if tb is not None:
+                boxes.append(tb)
+        for inner_m in _ANCHOR_RE.finditer(table_block):
+            in_box = parse_normalized_box(inner_m.group(2)) if inner_m.group(2) else None
+            if in_box is None and isinstance(g_map, dict):
+                in_box = _valid_box_from_entry(g_map.get(inner_m.group(1)))
+            if in_box is not None:
+                boxes.append(round_box(in_box))
+
+        stripped_table = _ANCHOR_RE.sub("", table_block)
+        union_box: list[float] | None = None
+        if boxes:
+            union_box = round_box([
+                min(b[0] for b in boxes),
+                min(b[1] for b in boxes),
+                max(b[2] for b in boxes),
+                max(b[3] for b in boxes),
+            ])
+
+        if lead_anchor:
+            # Keep existing leading anchor; attach union box if leading anchor had no box in inline/g_map
+            if union_box is not None:
+                lm = _ANCHOR_RE.search(lead_anchor)
+                if lm:
+                    has_lead_box = bool(
+                        (lm.group(2) and parse_normalized_box(lm.group(2)))
+                        or (isinstance(g_map, dict) and _valid_box_from_entry(g_map.get(lm.group(1))))
+                    )
+                    if not has_lead_box:
+                        lead_anchor = (
+                            f"<a id='{lm.group(1)}' box='[{union_box[0]}, {union_box[1]}, {union_box[2]}, {union_box[3]}]'></a>\n"
+                        )
+            return f"{lead_anchor}{stripped_table}"
+
+        wrap_id = f"__tbl_wrap_{tbl_wrap_seq}"
+        tbl_wrap_seq += 1
+        box_attr = (
+            f" box='[{union_box[0]}, {union_box[1]}, {union_box[2]}, {union_box[3]}]'"
+            if union_box is not None
+            else ""
+        )
+        return f"<a id='{wrap_id}'{box_attr}></a>\n{stripped_table}"
+
+    cleaned = _TABLE_BLOCK_RE.sub(_normalize_legacy_table_anchors, cleaned)
+
+    old_anchor_boxes: dict[str, list[float]] = {}
+    old_anchor_ids: set[str] = set()
+
+    def _repl_anchor(m: re.Match[str]) -> str:
+        old_id = m.group(1)
+        inline_raw = m.group(2)
+        inline_box = parse_normalized_box(inline_raw) if inline_raw else None
+        g_entry = g_map.get(old_id) if isinstance(g_map.get(old_id), dict) else None
+        box = round_box(inline_box) if inline_box is not None else _valid_box_from_entry(g_entry)
+        new_id = f"{local_pid}-{counters['a']}"
+        counters["a"] += 1
+        old_anchor_ids.add(old_id)
+        if box is not None:
+            old_anchor_boxes[old_id] = box
+        if isinstance(g_entry, dict) and isinstance(g_entry.get("atomic_grounding"), list):
+            for ag in g_entry["atomic_grounding"]:
+                abox = _valid_box_from_entry(ag)
+                if abox is not None:
+                    synth_lines.append({"box": abox, "text": "", "conf": 1.0})
+        if box is not None:
+            return f"<a id='{new_id}' box='[{box[0]}, {box[1]}, {box[2]}, {box[3]}]'></a>"
+        return f"<a id='{new_id}'></a>"
+
+    rewritten = _ANCHOR_RE.sub(_repl_anchor, cleaned)
+    if counters["a"] == 0:
+        rewritten = f"<a id='{local_pid}-0'></a>\n{rewritten.strip()}"
+    rewritten = _rewrite_table_and_cell_ids(rewritten, local_pid, counters)
+
+    cells_by_chunk = rec.get("cells_by_chunk") or {}
+    if old_anchor_boxes and isinstance(cells_by_chunk, dict):
+        for old_cid, box in old_anchor_boxes.items():
+            cell_list = cells_by_chunk.get(old_cid)
+            if cell_list:
+                synth_tables.append({
+                    "box": box,
+                    "grid_type": "ruled",
+                    "cells": cell_list,
+                })
+
+    scaf = (
+        {
+            "page_id": local_pid,
+            "text_source": "salvaged",
+            "tables": synth_tables,
+            "lines": synth_lines,
+            "blocks": [],
+            "visual_blobs": [],
+        }
+        if (synth_tables or synth_lines)
+        else None
+    )
+    return rewritten.strip() + "\n", scaf

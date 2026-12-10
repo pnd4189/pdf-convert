@@ -788,11 +788,14 @@ def main():
         os.replace(prov_temp, provenance_path)
         prov_temp = None
 
-        directory_fd = os.open(output_dir, os.O_DIRECTORY)
         try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
+            directory_fd = os.open(output_dir, os.O_DIRECTORY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+        except OSError:
+            pass
         print(final_path)
     except Exception as error:
         temporary_path.unlink(missing_ok=True)

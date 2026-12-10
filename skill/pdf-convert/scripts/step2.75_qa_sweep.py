@@ -30,7 +30,15 @@ from pathlib import Path
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 
-from lib.ade_grounding import iter_ontology_blocks, parse_normalized_box
+from lib.ade_grounding import (
+    LEADER_PUNCT_RE,
+    REPEATED_CHAR_RUN_RE,
+    THOUGHT_LEAK_RE,
+    WATERMARK_URL_LINE_RE,
+    extract_visible_body_chars,
+    iter_ontology_blocks,
+    parse_normalized_box,
+)
 from lib.batch_policy import MAX_METADATA_PAGES
 
 # Accept canonical numeric IDs (`0-1`) and structured page-scoped IDs (`0-t1-r0-c0`) without leading zero ordinals.
@@ -254,6 +262,86 @@ def _issue(code: str, severity: str, detail: str) -> dict:
     return {"code": code, "severity": severity, "detail": detail[:240]}
 
 
+def _analyze_scaffold_coverage(scaf_data: dict | None) -> dict:
+    """Summarize reliable CV text, bottom-zone lines, ruled tables, and visual blobs in one pass."""
+    stats = {
+        "reliable_lines": 0,
+        "reliable_chars": 0,
+        "bottom_lines": 0,
+        "bottom_chars": 0,
+        "ink_bands": 0,
+        "dark_ratio": 0.0,
+        "ruled_multi_cell_tables": 0,
+        "has_diagonal_overlay": False,
+        "large_blobs": 0,
+    }
+    if not isinstance(scaf_data, dict):
+        return stats
+
+    try:
+        stats["dark_ratio"] = float(scaf_data.get("dark_ratio") or 0.0)
+    except (TypeError, ValueError):
+        stats["dark_ratio"] = 0.0
+    text_source = str(scaf_data.get("text_source") or "none")
+    raw_lines = scaf_data.get("lines") or []
+    if text_source == "ink_projection_fallback":
+        stats["ink_bands"] = len(raw_lines)
+    else:
+        for ln in raw_lines:
+            if not isinstance(ln, dict):
+                continue
+            txt = str(ln.get("text") or "")
+            if WATERMARK_URL_LINE_RE.search(txt):
+                continue
+            n_chars = len(re.sub(r"\s+", "", REPEATED_CHAR_RUN_RE.sub("", LEADER_PUNCT_RE.sub("", txt))))
+            if text_source in {"pdf_native", "pdf_hybrid"}:
+                is_reliable = n_chars >= 2
+            else:
+                try:
+                    conf = float(ln.get("conf", 1.0))
+                except (TypeError, ValueError):
+                    conf = 0.0
+                is_reliable = conf >= 0.78 and n_chars >= 4
+            if not is_reliable:
+                continue
+            stats["reliable_lines"] += 1
+            stats["reliable_chars"] += n_chars
+            box = ln.get("box")
+            if isinstance(box, list) and len(box) == 4:
+                try:
+                    top_y, bot_y = float(box[1]), float(box[3])
+                    if top_y >= 0.72 and bot_y <= 0.93:
+                        stats["bottom_lines"] += 1
+                        stats["bottom_chars"] += n_chars
+                except (TypeError, ValueError):
+                    pass
+
+    for tbl in scaf_data.get("tables") or []:
+        if not isinstance(tbl, dict):
+            continue
+        if tbl.get("has_diagonal_overlay"):
+            stats["has_diagonal_overlay"] = True
+        grid_type = str(tbl.get("grid_type") or "ruled")
+        rows = int(tbl.get("rows") or max(0, len(tbl.get("row_edges") or []) - 1))
+        cols = int(tbl.get("cols") or max(0, len(tbl.get("col_edges") or []) - 1))
+        cells = tbl.get("cells") or []
+        if grid_type == "ruled" and rows >= 2 and cols >= 2 and len(cells) >= 6:
+            stats["ruled_multi_cell_tables"] += 1
+
+    for blob in scaf_data.get("visual_blobs") or []:
+        if not isinstance(blob, dict):
+            continue
+        bb = blob.get("box")
+        if isinstance(bb, list) and len(bb) == 4:
+            try:
+                area = max(0.0, float(bb[2]) - float(bb[0])) * max(0.0, float(bb[3]) - float(bb[1]))
+                if area >= 0.04:
+                    stats["large_blobs"] += 1
+            except (TypeError, ValueError):
+                pass
+    return stats
+
+
 def run_qa(
     md_dir,
     manifest_path=None,
@@ -408,10 +496,34 @@ def run_qa(
             page_report["hard_issues"].append(
                 _issue("UNEXPECTED_PAGE", "hard", "page is outside the manifest's exact source-page set")
             )
-        # M3 fix: only honor BLANK_PAGE_RE when the file contains no real content outside HTML comments.
+
+        scaf_data: dict | None = None
+        scaf_path_raw = (expected_render or {}).get("scaffold_path")
+        if scaf_path_raw and Path(str(scaf_path_raw)).is_file():
+            try:
+                scaf_data = _load_bounded_json(Path(str(scaf_path_raw)), 8 * 1024 * 1024, "CV scaffold")
+            except ValueError:
+                scaf_data = None
+        scaf_stats = _analyze_scaffold_coverage(scaf_data)
+
+        # M3 + Zero-Omission Gate A: honor BLANK_PAGE_RE only if empty AND CV scaffold found no content.
         if BLANK_PAGE_RE.search(content):
             non_comment = HTML_COMMENT_RE.sub("", content).strip()
             if not non_comment:
+                if (
+                    (scaf_stats["reliable_lines"] >= 2 and scaf_stats["reliable_chars"] >= 35)
+                    or scaf_stats["ruled_multi_cell_tables"] > 0
+                    or scaf_stats["ink_bands"] >= 5
+                ):
+                    page_report["hard_issues"].append(
+                        _issue(
+                            "FALSE_BLANK_PAGE",
+                            "hard",
+                            f"page marked TRANG TRỐNG but CV scaffold detected content "
+                            f"(lines={scaf_stats['reliable_lines']}, chars={scaf_stats['reliable_chars']}, "
+                            f"tables={scaf_stats['ruled_multi_cell_tables']}, ink_bands={scaf_stats['ink_bands']})",
+                        )
+                    )
                 continue
             page_report["hard_issues"].append(
                 _issue("BLANK_MARKER_WITH_CONTENT", "hard", "blank-page marker present alongside non-empty content")
@@ -423,6 +535,12 @@ def run_qa(
                 _issue("FORCE_ACCEPT_FORBIDDEN" if safe_pdf else "QA_WARNING", severity, "force-accepted pages are not valid safe artifacts")
             )
             continue
+
+        # Zero-Omission Gate B: block leaked VLM internal thoughts / system prompt text.
+        if THOUGHT_LEAK_RE.search(content):
+            page_report["hard_issues"].append(
+                _issue("MODEL_THOUGHT_LEAK", "hard", "leaked internal model chain-of-thought or system prompt instruction")
+            )
 
         issues = []
         seen_page_ids: set[str] = set()
@@ -496,7 +614,7 @@ def run_qa(
                 "không được dump text từ Docling/generate_md.py."
             )
 
-        # Check 5: visual semantics (supports both suffix and prefix ontology syntax)
+        # Check 5: visual semantics & zero-omission coverage gates
         page_candidates = visual_candidates.get(pnum_1based, [])
         has_html_table = bool(TABLE_HTML_RE.search(content))
         ontology_blocks = iter_ontology_blocks(content)
@@ -506,22 +624,90 @@ def run_qa(
             if kind in {"figure", "diagram", "logo", "attestation", "scan_code", "card"}
         ]
 
-        scaffold_needs_figure = False
-        scaffold_large_blobs = 0
-        scaf_path_raw = (expected_render or {}).get("scaffold_path")
-        if scaf_path_raw and Path(str(scaf_path_raw)).is_file():
-            try:
-                scaf_data = _load_bounded_json(Path(str(scaf_path_raw)), 8 * 1024 * 1024, "CV scaffold")
-                if any(t.get("has_diagonal_overlay") for t in scaf_data.get("tables", [])):
-                    scaffold_needs_figure = True
-                for blob in scaf_data.get("visual_blobs", []):
-                    bb = blob.get("box")
-                    if isinstance(bb, list) and len(bb) == 4:
-                        area = max(0.0, bb[2] - bb[0]) * max(0.0, bb[3] - bb[1])
-                        if area >= 0.04:
-                            scaffold_large_blobs += 1
-            except ValueError:
-                pass
+        visible_body_chars = extract_visible_body_chars(content)
+        # Zero-Omission Gate C: reject anchor-only empty pages with 0 text and 0 visual blocks.
+        if visible_body_chars == 0 and not ontology_blocks:
+            page_report["hard_issues"].append(
+                _issue("EMPTY_PAGE_CONTENT", "hard", "anchor-only empty page contains zero visible text and zero visual blocks")
+            )
+        # Zero-Omission Gate D: reject dropped content on short/medium pages against CV scaffold.
+        if (
+            scaf_stats["reliable_lines"] >= 2
+            and scaf_stats["reliable_chars"] >= 40
+            and not figures
+            and visible_body_chars < max(15, int(scaf_stats["reliable_chars"] * 0.22))
+        ):
+            page_report["hard_issues"].append(
+                _issue(
+                    "OMITTED_SHORT_PAGE_TEXT",
+                    "hard",
+                    f"extracted body text ({visible_body_chars} chars) dropped content vs CV scaffold "
+                    f"({scaf_stats['reliable_chars']} chars across {scaf_stats['reliable_lines']} lines)",
+                )
+            )
+        # Zero-Omission Gate E: reject severely truncated dense prose pages against CV scaffold.
+        elif (
+            scaf_stats["reliable_lines"] >= 8
+            and scaf_stats["reliable_chars"] >= 350
+            and not figures
+            and visible_body_chars < int(scaf_stats["reliable_chars"] * 0.45)
+        ):
+            page_report["hard_issues"].append(
+                _issue(
+                    "TRUNCATED_PAGE_TEXT",
+                    "hard",
+                    f"page text appears truncated ({visible_body_chars}/{scaf_stats['reliable_chars']} non-ws chars vs CV scaffold)",
+                )
+            )
+
+        # Zero-Omission Gate F: reject bottom-third truncation when scaffold has dense bottom text.
+        parsed_boxes = [pb for _, b in anchors if b for pb in (parse_normalized_box(b),) if pb is not None]
+        if (
+            parsed_boxes
+            and scaf_stats["reliable_lines"] >= 10
+            and scaf_stats["bottom_lines"] >= 3
+            and scaf_stats["bottom_chars"] >= 90
+            and not figures
+            and max(pb[3] for pb in parsed_boxes) < 0.60
+            and visible_body_chars < int(scaf_stats["reliable_chars"] * 0.72)
+        ):
+            page_report["hard_issues"].append(
+                _issue(
+                    "OMITTED_BOTTOM_SECTION",
+                    "hard",
+                    "bottom third of page contains reliable text lines in CV scaffold but all grounded chunks end above y=0.60",
+                )
+            )
+
+        # Zero-Omission Gate G: reject omitted multi-cell ruled tables (>= 6 cells) detected by CV.
+        if safe_pdf and scaf_stats["ruled_multi_cell_tables"] > 0 and not has_html_table and not figures:
+            page_report["hard_issues"].append(
+                _issue(
+                    "MISSING_RULED_TABLE",
+                    "hard",
+                    f"CV detected {scaf_stats['ruled_multi_cell_tables']} multi-cell ruled table(s) (>=6 cells) but output lacks HTML <table>",
+                )
+            )
+
+        # Zero-Omission Gate H: pure-CV dense scan truncation check (zero external OCR dependency).
+        if (
+            scaf_stats["ink_bands"] >= 12
+            and scaf_stats["dark_ratio"] >= 0.045
+            and not figures
+            and not has_html_table
+            and visible_body_chars < 65
+        ):
+            page_report["hard_issues"].append(
+                _issue(
+                    "TRUNCATED_SCAN_INK_BANDS",
+                    "hard",
+                    f"dense scanned page ({scaf_stats['ink_bands']} CV ink bands, dark_ratio={scaf_stats['dark_ratio']:.3f}) "
+                    f"yielded only {visible_body_chars} body chars",
+                )
+            )
+
+        scaffold_needs_figure = bool(scaf_stats["has_diagonal_overlay"])
+        scaffold_large_blobs = int(scaf_stats["large_blobs"])
 
         if page_candidates and not figures and not has_html_table:
             issues.append(

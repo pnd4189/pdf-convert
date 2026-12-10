@@ -50,12 +50,14 @@ Accept all requests under one `/pdf-convert` surface:
 |---|---|---|
 | `--file <pdf>` (or positional path) | — | Convert one PDF (auto-splits & stitches if `> --max-pages-per-part`) |
 | `--folder <dir>` | — | Convert every PDF in a folder sequentially (isolates corrupt PDFs) |
+| `--repair <existing.json>` | — | Surgical page-level repair: audit existing JSON vs `--file <pdf>`, salvage healthy pages (`0` tokens), re-OCR ONLY defective/missing pages |
+| `--overwrite-target <out.json>` | `<existing.json>` | Exact final `.json` path to overwrite in place during `--repair` (also writes sibling `.md` + `.provenance.json`) |
 | `--output <dir>` | `<target>/pdf-convert-output` | Destination directory for unified `<book>.json`, `<book>.md` & `.provenance.json` |
 | `--state-root <dir>` | `~/.local/state/pdf-convert-agy` | Private durable checkpoint dir (must NOT overlap `--output` or `brain/`) |
 | `--recursive` / `--order size-asc\|name` | `false` / `size-asc` | Recurse subfolders; smallest-first finishes quick books early |
 | `--max-pages-per-part N` | `200` | Lossless split threshold for huge books (stitched back into 1 JSON) |
 | `--max-pages N` / `--max-books N` | `0` (all) | Session cap to preserve `agy` quota for other work; re-run to resume |
-| `--all-neon` (`--heavy-only`) | `false` | Force `heavy_vision` on every page (skip `fast_vision` routing) |
+| `--all-neon` (`--heavy-only`) | `true` (recommended) | Prioritize `Gemini 4 Neon (Medium)` on every page (recommended for scans, tables, diagrams, Huyền Học books); use `--allow-fast-routing` to opt into `fast_vision` on simple digital prose |
 | `--export-v1` | `false` | Also emit legacy Gen1 flat `<book>.ade_v1.json` sidecar (default `<book>.json` is already latest LandingAI Gen2 `dpt-3` / OpenAPI v1.1.0) |
 | `--dry-run` / `--status` / `--retry-failed` | — | Preview plan (0 quota), print live `HEALTH:` & temp MB, or retry failed PDFs |
 | `--no-swarm` | `false` | Use `run_workflow` (`agy_pdf_workflow.py`) instead of exact-effort micro-workers |
@@ -63,17 +65,33 @@ Accept all requests under one `/pdf-convert` surface:
 ## Authority and safety boundaries
 
 - **100% interactive `agy` quota pool only:** Never call Vertex AI, Gemini external APIs,
-  LandingAI APIs, or read Google OAuth/key files during conversion. Never shell out to
-  headless `agy -p` / `gemini -p` (blocked by `~/.local/bin/agy`).
+  LandingAI APIs, or read Google OAuth/key files during conversion. Never use `gemini -p`.
+  Headless `agy -p "/pdf-convert ..."` is allowed since the owner's rule of 2026-12-02
+  (Antigravity Terms section 6) when the owner assigns the job, e.g. Hermes supervising it:
+  run the unmodified `~/.local/bin/agy`, always pass `--model`, and add
+  `--dangerously-skip-permissions --sandbox` because headless mode cannot ask for permissions
+  (verified 2026-12-10: 1-page `--file` run finished in 43 s). Never reuse agy's OAuth token
+  elsewhere or use agy as a raw model backend for another agent.
 - **Dynamic live model discovery (zero hardcoded model IDs):** Always discover available `agy`
   models and live `quota_remaining` at session start via `swarm(action="models", all=True)`
   (explicitly authorized by this skill) and resolve roles through `scripts/lib/model_selector.py`.
-- **Empirically verified effort defaults (2026-11-29 5-page benchmark):**
-  - `heavy_vision` (tables, diagrams, logos/stamps, smudged/2-column scans, QA retries):
-    **`medium`** effort (currently resolves to `Gemini 4 Neon (Medium)` — matches `High` accuracy
-    at 2.85× speed, avoiding `High`/`XHigh` quota burn).
-  - `fast_vision` (clean single-column text): **`low`** effort (currently resolves to
-    `Gemini 4 Hydrogen (Low)` — 17.7s/page, 2.6× faster than `Neon Medium`).
+- **100% Pure Gemini Vision OCR (zero external OCR tools):** Never run `RapidOCR` or weak external
+  OCR engines during `/pdf-convert` conversion, QA, or repair. OpenCV (`lib/cv_grounding.py`,
+  `use_ocr=False`) computes **pure geometric pixel coordinates** (ruled table grids, merged cells,
+  diagonal overlays, visual blobs, horizontal ink-band boxes) without injecting noisy OCR text hints;
+  Gemini Vision transcribes 100% of text, Vietnamese/Hán-Nôm diacritics, tables, and diagrams directly
+  from crisp 250-DPI PNGs.
+- **Neon-first prioritization & empirically verified effort defaults (Google `thinking_level` + OmniDocBench + 2026-11-29 5-page benchmark):**
+  - **Primary (`heavy_vision` — default for all scanned, tabular, diagram, and Huyền Học pages):**
+    **`Gemini 4 Neon (Medium)`** (`medium` effort) — matches `Neon High` verbatim on 12-palace Tử Vi
+    grids (`13/13` cells), Tam Phương diagonal diagrams (`0.9846` == `0.9846`), and 65-cell tables
+    (`4,842` vs `4,849` chars = `99.86%`), avoids `Low`'s ~500-char table drops and `High`/`XHigh`'s
+    overthinking/thought-leak risk, at **2.85× speed (`46.4s/page` vs `132.4s/page`)** and `1/3` quota cost.
+  - **Automatic QA-Retry Escalation (`escalated_heavy_vision`):** When any complex diagram/table page
+    fails QA once (`heavy_attempt >= 1`) on `Neon Medium`, escalate that slice to **`Gemini 4 Neon (High)`**
+    (or pass `--heavy-effort high` explicitly for pure diagram volumes). Never auto-pick `XHigh` (`>255s/p`).
+  - **Opt-in `fast_vision` (`--allow-fast-routing`):** Only for clean single-column digital Unicode PDFs
+    with zero tables/diagrams (`Gemini 4 Hydrogen (Low)`, `150 DPI`).
 - **Strict `O(1)` RAM & disk hygiene:** Never render a whole book of PNGs up front. Render and
   hold at most **one slice (`1–4` pages)** under `<state-root>/active-slice/`; `commit-slice`
   deletes slice PNGs immediately after QA promotion, deletes part intermediates upon part merge,
@@ -99,13 +117,26 @@ skill directory.
 2. **Initialize / refresh durable batch plan (0 quota):**
    Run `agy_batch_cli.py plan` (without `--dry-run`, forwarding `--max-pages-per-part`,
    `--order`, `--recursive`, `--export-v1`, `--all-neon`, `--retry-failed`). Corrupt/unreadable
-   PDFs are isolated automatically; already-verified books (`>= 95%` coverage) are skipped.
+   PDFs are isolated automatically; already-verified books (`100%` exact page parity) are skipped.
+2b. **Surgical Page-Level Repair Mode (`--repair <existing.json>`):**
+   When repairing an existing incomplete/broken JSON (Gen1 0-based/1-based, multi-part `[phần 1-N]`,
+   or Gen2 `structure`), initialize repair instead of `plan`:
+   ```bash
+   $HOME/.claude/skills/.venv/bin/python3 <skill-dir>/scripts/agy_batch_cli.py repair \
+     --file "<source.pdf>" --existing-json "<broken.json>" \
+     [--overwrite-target "<target.json>"] --state-root "<state-root>" [--dry-run]
+   ```
+   All healthy pages are salvaged directly into `part-work/` (`0` LLM tokens) and ONLY defective/missing
+   pages are queued on `heavy_vision` (250 DPI). Then continue straight to Steps 3–4 (`next-slice` →
+   OCR → `commit-slice` or `--no-swarm` `agy_pdf_workflow.py`) to splice and overwrite `<target.json>` in place.
+   *(If a caller already ran `repair` on `--state-root` before invoking `/pdf-convert`, skip Steps 1–2b and proceed directly to Steps 3–4.)*
 3. **Discover live `agy` models & quotas (unless `--no-swarm`):**
    - Call `swarm(action="models", all=True)` and save the JSON response to `<state-root>/live_models.json`.
-   - Run `scripts/lib/model_selector.py --catalog-json "<state-root>/live_models.json" [--heavy-only]`
-     to dynamically resolve `heavy_vision.slug` (e.g. `gemini-4-neon-medium`) and `fast_vision.slug`
-     (e.g. `gemini-4-hydrogen-low`). If `quota_status == "exhausted"` (exit `75`), stop cleanly
-     and show `quota_resets` + the exact resume command.
+   - Run `scripts/lib/model_selector.py --catalog-json "<state-root>/live_models.json" --heavy-only`
+     (omit `--heavy-only` only when `--allow-fast-routing` is explicitly requested) to dynamically
+     resolve `heavy_vision.slug` (`gemini-4-neon-medium`) and `escalated_heavy_vision.slug`
+     (`gemini-4-neon-high` for QA retries with `heavy_attempt >= 1`). If `quota_status == "exhausted"`
+     (exit `75`), stop cleanly and show `quota_resets` + the exact resume command.
 4. **Process homogeneous slices sequentially with `O(1)` cleanup:**
    - **Default Engine (Recycled Micro-Workers — exact discovered model + effort):**
      Loop until `next-slice` returns `status: "done"` or `"limit_reached"`:
@@ -151,8 +182,9 @@ skill directory.
 
 ## Done when
 
-1. Every readable target book covers `>= 95%` of source pages with `VISION_SOURCE`-checked pages
-   passing `step2.75_qa_sweep.py` and zero `VISION_SOURCE` leakage in `<book>.json`.
+1. Every readable target book achieves exact **100% page parity (`page_count == source_pages`)** with
+   zero dropped/empty/truncated/thought-leaked pages, `VISION_SOURCE`-checked pages passing all
+   zero-omission hard-gates in `step2.75_qa_sweep.py`, and zero `VISION_SOURCE` leakage in `<book>.json`.
 2. Final `<book>.json` (LandingAI Gen2 `structure`) + `<book>.md` (byte-identical to `json["markdown"]`)
    + `<book>.provenance.json` (+ `<book>.ade_v1.json` when `--export-v1`) pass syntax & cell-bbox validation.
 3. `agy_batch_cli.py status` reports `temp_bytes == 0` (`0.00 MB` leftover temp files) and

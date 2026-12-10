@@ -47,6 +47,12 @@ from lib.batch_policy import (
 )
 from lib.cv_grounding import analyze_page_image, format_scaffold_for_prompt, write_scaffold_json
 from lib.job_identity import create_source_snapshot, safe_slug
+from lib.page_repair import (
+    audit_existing_pages,
+    load_existing_pages,
+    rehydrate_salvaged_page,
+    resolve_existing_json_inputs,
+)
 from lib.page_router import (
     DEFAULT_FAST_SLICE_SIZE,
     DEFAULT_HEAVY_SLICE_SIZE,
@@ -256,11 +262,15 @@ def _verified_book_complete(
     if not out_raw:
         return False
     out_path = Path(str(out_raw))
-    if output_dir is not None and out_path.parent.resolve() != output_dir.resolve():
+    overwrite_raw = entry.get("overwrite_target")
+    if overwrite_raw:
+        if out_path.resolve(strict=False) != Path(str(overwrite_raw)).resolve(strict=False):
+            return False
+    elif output_dir is not None and out_path.parent.resolve() != output_dir.resolve():
         return False
     if not out_path.is_file() or out_path.is_symlink():
         return False
-    return source_pages > 0 and output_page_count(out_path) >= int(source_pages * COVERAGE_FLOOR)
+    return source_pages > 0 and output_page_count(out_path) == source_pages
 
 
 def _load_state(state_path: Path) -> dict[str, Any]:
@@ -404,8 +414,9 @@ def _render_single_page_png(pdf_doc: Any, page_index: int, png_path: Path, dpi: 
 
 def _safe_analyze_page(png_path: Path, *, page_id: int, pdf_path: Path, pdf_doc: Any) -> dict[str, Any]:
     try:
+        # Pure Gemini Vision architecture: OpenCV extracts coordinate geometry ONLY (zero external RapidOCR).
         return analyze_page_image(
-            png_path, page_id=page_id, pdf_path=pdf_path, page_index=page_id, use_ocr=True, pdf_doc=pdf_doc
+            png_path, page_id=page_id, pdf_path=pdf_path, page_index=page_id, use_ocr=False, pdf_doc=pdf_doc
         )
     except ImportError:
         return {
@@ -690,9 +701,13 @@ def _finalize_book(
 ) -> tuple[bool, str | None, str | None, str | None]:
     """Promote single-part output or stitch multi-part book (LandingAI Gen2 default), then wipe all book temp files."""
     doc_key = str(entry["doc_key"])
-    out_dir = Path(str(entry.get("output_dir") or state["output_dir"]))
-    out_stem = str(entry["output_stem"])
-    final_json = out_dir / f"{out_stem}.json"
+    overwrite_raw = entry.get("overwrite_target")
+    if overwrite_raw:
+        final_json = Path(str(overwrite_raw))
+    else:
+        out_dir = Path(str(entry.get("output_dir") or state["output_dir"]))
+        out_stem = str(entry["output_stem"])
+        final_json = out_dir / f"{out_stem}.json"
     try:
         if len(entry["parts"]) == 1:
             res = _promote_single_part_output(
@@ -719,6 +734,17 @@ def _finalize_book(
             pages_final = int(stitched["metadata"]["page_count"])
             final_v1 = stitched["ade_v1_json"]
             final_md = stitched["output_md"]
+
+        expected_pages = int(entry["source_pages"])
+        if pages_final != expected_pages:
+            raise StitchError(f"final page count mismatch: {pages_final}/{expected_pages}")
+
+        prov_dir = final_json.parent / "_provenance"
+        if prov_dir.is_dir():
+            prov_src = final_json.with_suffix(".provenance.json")
+            if prov_src.is_file():
+                _copy_atomic(prov_src, prov_dir / f"{final_json.stem}.provenance.json")
+            (prov_dir / f"{final_json.stem}.quality.json").unlink(missing_ok=True)
 
         entry["status"] = "complete"
         entry["final_output"] = str(final_json)
@@ -961,6 +987,219 @@ def cmd_plan(args: argparse.Namespace) -> int:
 
     _emit_json(summary, args.json_out)
     return 0
+
+
+def cmd_repair(args: argparse.Namespace) -> int:
+    """Audit an existing broken JSON against its source PDF and queue ONLY defective pages."""
+    import fitz
+
+    try:
+        source_pdf = Path(args.file).expanduser().resolve(strict=True)
+        if not source_pdf.is_file() or source_pdf.suffix.lower() != ".pdf":
+            raise ValueError(f"not a PDF file: {args.file}")
+        json_paths, default_target = resolve_existing_json_inputs(args.existing_json)
+    except Exception as exc:
+        _emit_json({"error": str(exc)}, args.json_out)
+        return 1
+
+    overwrite_target = (
+        Path(args.overwrite_target).expanduser().resolve(strict=False)
+        if args.overwrite_target
+        else default_target.expanduser().resolve(strict=False)
+    )
+    state_root = Path(args.state_root).expanduser().resolve()
+    try:
+        _check_non_overlapping(state_root, overwrite_target.parent)
+    except ValueError as exc:
+        _emit_json({"error": str(exc)}, args.json_out)
+        return 1
+    ro_err = _check_writable_output_dir(overwrite_target.parent)
+    if ro_err:
+        _emit_json({"error": ro_err}, args.json_out)
+        return 1
+
+    if args.dry_run:
+        pdf_doc = fitz.open(source_pdf)
+        try:
+            total_pages = int(pdf_doc.page_count)
+            existing_by_pid = load_existing_pages(json_paths, total_pages, pdf_doc)
+            audit = audit_existing_pages(existing_by_pid, pdf_doc, total_pages)
+        finally:
+            pdf_doc.close()
+        defects_1b = sorted(audit["defects_by_page_1based"].keys())
+        sample = [
+            {"page": p1, "reason": audit["defects_by_page_1based"][p1]}
+            for p1 in defects_1b[:25]
+        ]
+        _emit_json({
+            "mode": "repair-dry-run",
+            "source": str(source_pdf),
+            "existing_json": [str(p) for p in json_paths],
+            "overwrite_target": str(overwrite_target),
+            "total_pages": total_pages,
+            "salvaged_pages": len(audit["salvaged_pids"]),
+            "defective_pages_count": len(audit["defective_pids"]),
+            "defective_pages_1based": defects_1b,
+            "defect_counts": audit["defect_counts"],
+            "defects_sample": sample,
+            "already_healthy": len(audit["defective_pids"]) == 0,
+        }, args.json_out)
+        return 0
+
+    state_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock_path = state_root / ".batch.lock"
+    state_path = state_root / STATE_FILENAME
+
+    with lock_path.open("a+") as lk:
+        fcntl.flock(lk.fileno(), fcntl.LOCK_EX)
+        try:
+            st = source_pdf.stat()
+            size_b, mtime_ns = int(st.st_size), int(st.st_mtime_ns)
+            if args.stage_local or _is_fuse_or_network_path(source_pdf):
+                stage_dir = state_root / "stage"
+                stage_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                staged_tmp = stage_dir / f".repair-stage-{os.getpid()}.pdf"
+                try:
+                    create_source_snapshot(source_pdf, staged_tmp)
+                    digest = sha256_file(staged_tmp)
+                    doc_key = f"{safe_slug(source_pdf.stem, 32)}-{digest[:12]}"
+                    work_source = stage_dir / f"{doc_key}.pdf"
+                    os.replace(staged_tmp, work_source)
+                finally:
+                    staged_tmp.unlink(missing_ok=True)
+            else:
+                digest = sha256_file(source_pdf)
+                doc_key = f"{safe_slug(source_pdf.stem, 32)}-{digest[:12]}"
+                work_source = source_pdf
+
+            pdf_doc = fitz.open(work_source)
+            try:
+                total_pages = int(pdf_doc.page_count)
+                existing_by_pid = load_existing_pages(json_paths, total_pages, pdf_doc)
+                audit = audit_existing_pages(existing_by_pid, pdf_doc, total_pages)
+            finally:
+                pdf_doc.close()
+
+            salvaged_set = set(audit["salvaged_pids"])
+            defective_set = set(audit["defective_pids"])
+
+            parts = split_pdf_lossless(
+                work_source,
+                state_root / "split-work" / doc_key,
+                max_pages_per_part=args.max_pages_per_part,
+            )
+            part_work_doc = state_root / "part-work" / doc_key
+            if part_work_doc.exists() and not part_work_doc.is_symlink():
+                shutil.rmtree(part_work_doc, ignore_errors=True)
+
+            for part in parts:
+                p_idx = int(part["part_index"])
+                p_offset = int(part["page_offset"])
+                p_count = int(part["page_count"])
+                part["status"] = "pending"
+                part["output_json"] = None
+
+                part_dir = part_work_doc / f"part-{p_idx:04d}"
+                pages_dir = part_dir / "pages"
+                scaf_dir = part_dir / "scaffolds"
+                pages_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                scaf_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+                resume: dict[str, Any] = {
+                    "version": 2,
+                    "page_count": p_count,
+                    "pages": {},
+                    "escalated_pages": [],
+                    "page_attempts": {},
+                }
+                for local_pid in range(p_count):
+                    global_pid = p_offset + local_pid
+                    if global_pid in salvaged_set:
+                        body_md, synth_scaf = rehydrate_salvaged_page(existing_by_pid[global_pid], local_pid)
+                        salvage_sha = hashlib.sha256(body_md.encode("utf-8")).hexdigest()
+                        salvage_ref = str(
+                            (part_dir / "salvaged-ref" / f"page_{local_pid}.png").resolve(strict=False)
+                        )
+                        full_md = f"<!-- VISION_SOURCE: {salvage_ref} sha256={salvage_sha} -->\n{body_md}"
+                        _write_text_atomic(pages_dir / f"page_{local_pid}.md", full_md)
+                        binding: dict[str, Any] = {
+                            "page_id": local_pid,
+                            "source_page": local_pid + 1,
+                            "png_name": f"page_{local_pid}.png",
+                            "png_path": salvage_ref,
+                            "png_sha256": salvage_sha,
+                        }
+                        if synth_scaf is not None:
+                            scaf_path = scaf_dir / f"page_{local_pid}.scaffold.json"
+                            write_scaffold_json(synth_scaf, scaf_path)
+                            binding["scaffold_path"] = str(scaf_path.resolve())
+                        resume["pages"][str(local_pid)] = {
+                            "status": "complete",
+                            "role": "salvaged",
+                            "model_used": "salvaged-existing",
+                            "binding": binding,
+                            "markdown_sha256": hashlib.sha256(full_md.encode("utf-8")).hexdigest(),
+                        }
+                    elif global_pid in defective_set:
+                        resume["escalated_pages"].append(local_pid)
+
+                write_json_atomic(part_dir / "resume.json", resume)
+
+            state = _load_state(state_path)
+            overwrite_target.parent.mkdir(parents=True, exist_ok=True)
+            defects_1b = sorted(audit["defects_by_page_1based"].keys())
+            state["source_target"] = str(source_pdf)
+            state["output_dir"] = str(overwrite_target.parent)
+            state["state_root"] = str(state_root)
+            state["order_keys"] = [doc_key]
+            state["options"] = {
+                "max_pages_per_part": args.max_pages_per_part,
+                "export_v1": bool(args.export_v1),
+                "all_neon": True,
+                "soft_policy": args.soft_policy,
+                "stage_local": bool(args.stage_local),
+            }
+            state["documents"][doc_key] = {
+                "doc_key": doc_key,
+                "source": str(source_pdf),
+                "source_basename": source_pdf.name,
+                "source_sha256": digest,
+                "source_bytes": size_b,
+                "source_mtime_ns": mtime_ns,
+                "source_pages": total_pages,
+                "output_dir": str(overwrite_target.parent),
+                "output_stem": overwrite_target.stem,
+                "overwrite_target": str(overwrite_target),
+                "repair_mode": True,
+                "repair_summary": {
+                    "salvaged_pages": len(audit["salvaged_pids"]),
+                    "defective_pages": len(audit["defective_pids"]),
+                    "defect_counts": audit["defect_counts"],
+                },
+                "parts": parts,
+                "status": "pending",
+                "updated_at": time.time(),
+            }
+            state["runner_status"] = "ready"
+            _save_state(state_path, state)
+
+            _emit_json({
+                "mode": "repair-planned",
+                "doc_key": doc_key,
+                "state_root": str(state_root),
+                "source": str(source_pdf),
+                "existing_json": [str(p) for p in json_paths],
+                "overwrite_target": str(overwrite_target),
+                "total_pages": total_pages,
+                "parts": len(parts),
+                "salvaged_pages": len(audit["salvaged_pids"]),
+                "defective_pages_count": len(audit["defective_pids"]),
+                "defective_pages_1based": defects_1b,
+                "defect_counts": audit["defect_counts"],
+            }, args.json_out)
+            return 0
+        finally:
+            fcntl.flock(lk.fileno(), fcntl.LOCK_UN)
 
 
 def _load_part_resume(resume_path: Path, part_pages: int) -> dict[str, Any]:
@@ -1266,6 +1505,7 @@ def cmd_next_slice(args: argparse.Namespace) -> int:
                 "part_completed_before": len(completed_ids),
                 "slice_id": slice_id,
                 "role": chosen_slice["role"],
+                "heavy_attempt": max((int((resume.get("page_attempts") or {}).get(str(pid), 0)) for pid in chosen_pids), default=0),
                 "reasons": chosen_slice["reasons"],
                 "recommended_dpi": chosen_slice["recommended_dpi"],
                 "page_ids": chosen_pids,
@@ -1573,15 +1813,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_plan.add_argument("--export-v1", action="store_true", help="Also emit legacy Gen1 flat <book>.ade_v1.json (default <book>.json is LandingAI Gen2)")
     p_plan.add_argument("--export-v2", action="store_true", help=argparse.SUPPRESS)
     p_plan.add_argument("--all-neon", action="store_true")
+    p_plan.add_argument("--allow-fast-routing", action="store_true", help="Opt-in fast_vision routing on simple digital text pages")
     p_plan.add_argument("--soft-policy", choices=("allow-with-warning", "reject"), default="allow-with-warning")
     p_plan.add_argument("--retry-failed", action="store_true")
     p_plan.add_argument("--stage-local", action="store_true")
     p_plan.add_argument("--dry-run", action="store_true")
     p_plan.add_argument("--json-out", type=Path, default=None)
 
+    p_repair = sub.add_parser("repair", help="Audit an existing JSON against its PDF, salvage healthy pages, and queue ONLY defective pages")
+    p_repair.add_argument("--file", required=True, type=Path)
+    p_repair.add_argument("--existing-json", required=True, type=Path, nargs="+")
+    p_repair.add_argument("--overwrite-target", type=Path, default=None)
+    p_repair.add_argument("--state-root", default=DEFAULT_STATE_ROOT)
+    p_repair.add_argument("--max-pages-per-part", type=int, default=DEFAULT_MAX_PAGES_PER_PART)
+    p_repair.add_argument("--export-v1", action="store_true")
+    p_repair.add_argument("--soft-policy", choices=("allow-with-warning", "reject"), default="allow-with-warning")
+    p_repair.add_argument("--stage-local", action="store_true")
+    p_repair.add_argument("--dry-run", action="store_true")
+    p_repair.add_argument("--json-out", type=Path, default=None)
+
     p_next = sub.add_parser("next-slice", help="Render & CV-route the next single homogeneous slice (1-4 pages)")
     p_next.add_argument("--state-root", default=DEFAULT_STATE_ROOT)
     p_next.add_argument("--all-neon", action="store_true")
+    p_next.add_argument("--allow-fast-routing", action="store_true")
     p_next.add_argument("--max-pages", type=int, default=0)
     p_next.add_argument("--max-books", type=int, default=0)
     p_next.add_argument("--pages-done-this-run", type=int, default=0)
@@ -1619,6 +1873,8 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "plan":
         return cmd_plan(args)
+    if args.command == "repair":
+        return cmd_repair(args)
     if args.command == "next-slice":
         return cmd_next_slice(args)
     if args.command == "commit-slice":

@@ -596,4 +596,164 @@ def test_norm_tokens_normalizes_nfd_vietnamese_for_table_row_alignment():
     assert edges[0] < edges[1] < edges[2]
 
 
+def test_zero_omission_qa_hard_gates_empty_false_blank_thought_leak_truncation_and_ruled_table(tmp_path: Path):
+    """Zero-omission QA hard gates block anchor-only, false blank, thought leaks, truncation, and omitted ruled tables."""
+    md_dir = tmp_path / "md"
+    md_dir.mkdir()
+    png = _draw_tuvi_grid(tmp_path / "grid_qa.png", open_outer=False, diagonal=False)
+    h = hashlib.sha256(png.read_bytes()).hexdigest()
+
+    dense_lines = [
+        {"box": [0.10, 0.08 + i * 0.05, 0.88, 0.11 + i * 0.05], "text": f"Dòng nội dung đầy đủ thứ {i + 1} của chương luận giải Tử Vi Đẩu Số rất chi tiết.", "conf": 0.99}
+        for i in range(15)
+    ]
+    scaf_dense = tmp_path / "dense.scaffold.json"
+    cv_grounding.write_scaffold_json(
+        {"page_id": 0, "text_source": "pdf_native", "lines": dense_lines, "tables": [], "visual_blobs": [], "blocks": []},
+        scaf_dense,
+    )
+    scaf_blank = tmp_path / "blank.scaffold.json"
+    cv_grounding.write_scaffold_json(
+        {"page_id": 0, "text_source": "none", "lines": [], "tables": [], "visual_blobs": [], "blocks": []},
+        scaf_blank,
+    )
+    scaf_grid = tmp_path / "grid.scaffold.json"
+    cv_grounding.write_scaffold_json(
+        cv_grounding.analyze_page_image(png, page_id=0, use_ocr=False),
+        scaf_grid,
+    )
+
+    def _run_case(md_body: str, scaf_path: Path | None) -> dict:
+        (md_dir / "page_0.md").write_text(
+            f"<!-- VISION_SOURCE: {png} sha256={h} -->\n{md_body}",
+            encoding="utf-8",
+        )
+        rendered_item = {"source_page": 1, "page_id": 0, "png_path": str(png), "png_sha256": h}
+        if scaf_path is not None:
+            rendered_item["scaffold_path"] = str(scaf_path)
+        manifest = {
+            "mode": "safe_pdf_metadata_only", "pdf_vision_only": True,
+            "pages": [1], "source_basename": "z.pdf", "source_sha256": "s",
+            "rendered_pages": [rendered_item],
+        }
+        mpath = tmp_path / "m.json"
+        mpath.write_text(json.dumps(manifest), encoding="utf-8")
+        return qa.run_qa(md_dir, mpath)
+
+    # 1. Anchor-only empty page -> HARD_FAIL (EMPTY_PAGE_CONTENT)
+    rep_empty = _run_case("<a id='0-0' box='[0.1, 0.1, 0.9, 0.9]'></a>\n", None)
+    assert rep_empty["overall_status"] == "HARD_FAIL"
+    assert any(iss["code"] == "EMPTY_PAGE_CONTENT" for iss in rep_empty["pages"]["0"]["hard_issues"])
+
+    # 2. Marginalia-only page against dense scaffold -> HARD_FAIL (OMITTED_SHORT_PAGE_TEXT)
+    rep_marg = _run_case("<a id='0-0' box='[0.1, 0.90, 0.2, 0.95]'></a>\n<:: 12 : marginalia ::>\n", scaf_dense)
+    assert rep_marg["overall_status"] == "HARD_FAIL"
+    assert any(iss["code"] in {"OMITTED_SHORT_PAGE_TEXT", "TRUNCATED_PAGE_TEXT"} for iss in rep_marg["pages"]["0"]["hard_issues"])
+
+    # 3. False TRANG TRỐNG when scaffold has dense text or 13-cell ruled grid -> HARD_FAIL (FALSE_BLANK_PAGE)
+    rep_fb_text = _run_case("<!-- TRANG TRỐNG - ĐÃ XÁC MINH -->\n", scaf_dense)
+    assert rep_fb_text["overall_status"] == "HARD_FAIL"
+    assert any(iss["code"] == "FALSE_BLANK_PAGE" for iss in rep_fb_text["pages"]["0"]["hard_issues"])
+
+    rep_fb_grid = _run_case("<!-- TRANG TRỐNG - ĐÃ XÁC MINH -->\n", scaf_grid)
+    assert rep_fb_grid["overall_status"] == "HARD_FAIL"
+    assert any(iss["code"] == "FALSE_BLANK_PAGE" for iss in rep_fb_grid["pages"]["0"]["hard_issues"])
+
+    # True blank page with empty scaffold -> PASS
+    rep_true_blank = _run_case("<!-- TRANG TRỐNG - ĐÃ XÁC MINH -->\n", scaf_blank)
+    assert rep_true_blank["overall_status"] == "PASS"
+
+    # 4. Leaked chain-of-thought -> HARD_FAIL (MODEL_THOUGHT_LEAK); normal English "thought" -> PASS
+    rep_leak1 = _run_case(
+        "<a id='0-0' box='[0.1, 0.1, 0.9, 0.4]'></a>\n.94>thought CRITICAL INSTRUCTION 1: do not hallucinate\n",
+        scaf_blank,
+    )
+    assert rep_leak1["overall_status"] == "HARD_FAIL"
+    assert any(iss["code"] == "MODEL_THOUGHT_LEAK" for iss in rep_leak1["pages"]["0"]["hard_issues"])
+
+    rep_leak2 = _run_case(
+        "<a id='0-0' box='[0.1, 0.1, 0.9, 0.4]'></a>\n.ểm-thought I have received the image. Now I need to generate markdown.\n",
+        scaf_blank,
+    )
+    assert rep_leak2["overall_status"] == "HARD_FAIL"
+    assert any(iss["code"] == "MODEL_THOUGHT_LEAK" for iss in rep_leak2["pages"]["0"]["hard_issues"])
+
+    rep_normal = _run_case(
+        "<a id='0-0' box='[0.1, 0.1, 0.9, 0.4]'></a>\nThe author thought deeply about this theory and wrote two chapters.\n",
+        scaf_blank,
+    )
+    assert rep_normal["overall_status"] == "PASS"
+
+    # 5. Truncated prose (~120 chars vs ~800 chars in 15-line scaffold) -> HARD_FAIL (TRUNCATED_PAGE_TEXT)
+    rep_trunc = _run_case(
+        "<a id='0-0' box='[0.1, 0.08, 0.88, 0.25]'></a>\n"
+        + " ".join(f"Dòng nội dung thứ {i} ngắn gọn" for i in range(1, 7)) + "\n",
+        scaf_dense,
+    )
+    assert rep_trunc["overall_status"] == "HARD_FAIL"
+    assert any(iss["code"] in {"TRUNCATED_PAGE_TEXT", "OMITTED_SHORT_PAGE_TEXT"} for iss in rep_trunc["pages"]["0"]["hard_issues"])
+
+    # 6. 13-cell ruled grid in scaffold omitted from HTML table -> HARD_FAIL (MISSING_RULED_TABLE)
+    rep_no_tbl = _run_case(
+        "<a id='0-0' box='[0.1, 0.1, 0.9, 0.3]'></a>\nChỉ chép văn bản bình thường và bỏ qua hoàn toàn lá số 12 cung.\n",
+        scaf_grid,
+    )
+    assert rep_no_tbl["overall_status"] == "HARD_FAIL"
+    assert any(iss["code"] == "MISSING_RULED_TABLE" for iss in rep_no_tbl["pages"]["0"]["hard_issues"])
+
+    # 7. TOC page with dot leaders converted cleanly into HTML <table> without dots -> PASS (no false TRUNCATED_PAGE_TEXT)
+    toc_lines = [
+        {
+            "box": [0.10, 0.08 + i * 0.05, 0.88, 0.11 + i * 0.05],
+            "text": f"Mục lục chương {i + 1} ............................................................ {100 + i}",
+            "conf": 0.99,
+        }
+        for i in range(12)
+    ]
+    scaf_toc = tmp_path / "toc.scaffold.json"
+    cv_grounding.write_scaffold_json(
+        {"page_id": 0, "text_source": "pdf_native", "lines": toc_lines, "tables": [], "visual_blobs": [], "blocks": []},
+        scaf_toc,
+    )
+    toc_rows = "\n".join(
+        f"<tr><td id='0-c{i * 2}'>Mục lục chương {i + 1}</td><td id='0-c{i * 2 + 1}'>{100 + i}</td></tr>"
+        for i in range(12)
+    )
+    rep_toc = _run_case(
+        f"<a id='0-0' box='[0.10, 0.08, 0.88, 0.72]'></a>\n<table id='0-t0'>\n{toc_rows}\n</table>\n",
+        scaf_toc,
+    )
+    assert rep_toc["overall_status"] == "PASS"
+
+    # 8. Pure geometric OpenCV mode (use_ocr=False) masks scanned prose without RapidOCR and emits zero OCR hints
+    scan_img = np.full((1100, 800, 3), 255, dtype=np.uint8)
+    for idx in range(8):
+        cv2.putText(
+            scan_img,
+            f"Scanned line {idx + 1}: pure Gemini Neon Vision reads this directly.",
+            (60, 120 + idx * 80),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.70,
+            (20, 20, 20),
+            2,
+            cv2.LINE_AA,
+        )
+    scan_path = tmp_path / "pure_vision_scan.png"
+    cv2.imwrite(str(scan_path), scan_img)
+    scaf_pure = cv_grounding.analyze_page_image(scan_path, page_id=0, use_ocr=False)
+    assert scaf_pure["text_source"] == "ink_projection_fallback"
+    assert len(scaf_pure["lines"]) >= 6
+    assert scaf_pure["visual_blobs"] == []
+    assert scaf_pure["dark_ratio"] > 0.004
+    prompt_block = cv_grounding.format_scaffold_for_prompt(scaf_pure)
+    assert "| hint:" not in prompt_block
+
+    # 9. Mojibake PDF text layer & repeated border spam helpers filter cleanly
+    is_ctrl, is_tcvn = ade_grounding.is_corrupt_pdf_text_layer("L\x03O\u0b53L\x03QK\u0b5fQ\x03WK\u0b57\x03U\u0b63QJ")
+    assert is_ctrl is True and is_tcvn is False
+    assert ade_grounding.extract_visible_body_chars("TTTTTTTTTTTTTTTTTTTTT\nNội dung thật") == len("Nộidungthật")
+
+
+
+
 
