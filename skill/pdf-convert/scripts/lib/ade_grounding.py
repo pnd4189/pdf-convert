@@ -97,16 +97,22 @@ WATERMARK_BANNER_RE = re.compile(
 )
 PDF_MOJIBAKE_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\u0900-\u0fff]")
 PDF_TCVN3_MOJIBAKE_RE = re.compile(r"[®¸¹ª«¬µ¶·º»¼½¾]")
+# VNI-Windows legacy 2-byte vowel+diacritic pairs (e.g. `SOÅ TÖÛ VI`, `TÖÔÙNG PHAÙP`).
+# Excludes `[aAeEoO][áàãÁÀÃ]` so valid Unicode Vietnamese (`đoán`, `hoàn`, `loãng`) never matches.
+PDF_VNI_MOJIBAKE_RE = re.compile(
+    r"(?:[aAeEiIoOuUyYöÖ][ùøûõïÙØÛÕÏåÅäÄëË]|[öÖ][ôÔùøûõïÙØÛÕÏ])"
+)
 
 
 def is_corrupt_pdf_text_layer(text: str) -> tuple[bool, bool]:
-    """Return (is_ctrl_or_glyph_mojibake, is_legacy_tcvn3) for embedded PDF text."""
+    """Return (is_ctrl_or_glyph_mojibake, is_legacy_tcvn3_or_vni) for embedded PDF text."""
     if not text:
         return False, False
     n = len(text)
     is_ctrl = len(PDF_MOJIBAKE_CTRL_RE.findall(text)) > max(3, int(n * 0.01))
     is_tcvn = len(PDF_TCVN3_MOJIBAKE_RE.findall(text)) > max(8, int(n * 0.02))
-    return is_ctrl, is_tcvn
+    is_vni = len(PDF_VNI_MOJIBAKE_RE.findall(text)) > max(6, int(n * 0.015))
+    return is_ctrl, (is_tcvn or is_vni)
 
 
 _HTML_COMMENT_STRIP_RE = re.compile(r"<!--.*?-->", re.DOTALL)

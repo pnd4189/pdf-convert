@@ -1064,15 +1064,28 @@ def analyze_page_image(
 
     # Adaptive foreground ink mask (captures faint scan rules as well as dark text)
     bw_adapt = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 25, 15)
+    # Background-adaptive cutoffs prevent aged grey/brown scanned paper from counting as foreground ink
+    # while preserving exact white-paper thresholds (215 / 180 / 175).
+    y0_bg, y1_bg = int(height * 0.08), max(int(height * 0.08) + 1, int(height * 0.92))
+    x0_bg, x1_bg = int(width * 0.08), max(int(width * 0.08) + 1, int(width * 0.92))
+    sub_bg = gray[y0_bg:y1_bg, x0_bg:x1_bg]
+    non_margin_bg = sub_bg[sub_bg < 248]
+    paper_bg = float(np.percentile(non_margin_bg if non_margin_bg.size > sub_bg.size * 0.25 else sub_bg, 75))
+    grid_cutoff = min(215.0, max(70.0, paper_bg - 20.0))
+    vis_cutoff = min(180.0, max(60.0, paper_bg - 32.0))
+    dark_cutoff = min(175.0, max(55.0, paper_bg - 35.0))
+    bw_dark_local = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 41, 18)
+
     # C6: Neutral-ink grid mask excludes high-saturation colored arrows (bacphai_p50)
-    # and ultra-light watermarks/shading (gray >= 215).
-    bw_grid = np.where((sat < 60) & (gray < 215), bw_adapt, 0).astype(np.uint8)
+    # and ultra-light watermarks/shading.
+    bw_grid = np.where((sat < 60) & (gray < grid_cutoff), bw_adapt, 0).astype(np.uint8)
     # C6: High-saturation chromatic mask isolates colored arrows, stamps, and logos.
     chrom_mask = np.where((sat >= 60) & (val < 235), 255, 0).astype(np.uint8)
-    # C6: Visual-blob ink mask keeps dark ink (gray < 180) OR colored graphics,
-    # eliminating faint gray watermarks (gray >= 180, sat < 55) cleanly.
-    bw_visual = np.where((bw_adapt > 0) & ((gray < 180) | ((sat >= 55) & (val < 235))), 255, 0).astype(np.uint8)
-    dark_mask = np.where(gray < 175, 255, 0).astype(np.uint8)
+    # C6: Visual-blob ink mask keeps dark ink OR colored graphics, eliminating faint watermarks cleanly.
+    bw_visual = np.where((bw_adapt > 0) & ((gray < vis_cutoff) | ((sat >= 55) & (val < 235))), 255, 0).astype(np.uint8)
+    dark_mask = np.where(
+        ((bw_dark_local > 0) | (gray < max(40.0, dark_cutoff - 25.0))) & (gray < dark_cutoff), 255, 0
+    ).astype(np.uint8)
 
     ruled_tables, _ = _detect_ruled_tables(bw_grid, bw_adapt, chrom_mask, width, height)
 

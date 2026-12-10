@@ -545,3 +545,79 @@ def test_agy_batch_cli_surgical_repair_1based_legacy_and_inplace_overwrite(tmp_p
     assert rc == 0 and st_end["temp_bytes"] == 0 and st_end["health"].startswith("DONE")
 
 
+def test_vni_windows_pdf_text_layer_detected_without_unicode_false_positive():
+    from lib.ade_grounding import is_corrupt_pdf_text_layer
+
+    vni_sample = (
+        "SOÅ TÖÛ VI KINH NGHIEÄM – QUYEÅN HAÏ\n"
+        "Ñaët moät laù soá raát deã, nhöng ñoaùn soá raát khoù; "
+        "TÖÔÙNG PHAÙP TROÏN ÑÔØI – Böûu Sôn; CAÙCH TÌM TUOÅI NGUÕ HAØNH VAØ NGUÕ ÑEÁ TÖÛ CUÛA MÌNH."
+    )
+    is_ctrl, is_legacy = is_corrupt_pdf_text_layer(vni_sample)
+    assert is_ctrl is False
+    assert is_legacy is True
+
+    unicode_sample = (
+        "SỔ TỬ VI KINH NGHIỆM – QUYỂN HẠ. "
+        "Đặt một lá số rất dễ, nhưng đoán số rất khó; hoàn toàn chuẩn xác, không loãng ý; "
+        "BIBLIOTHÈQUE NATIONALE DU VIET NAM, español, niño, création, não."
+    )
+    assert is_corrupt_pdf_text_layer(unicode_sample) == (False, False)
+
+
+def test_aged_paper_adaptive_ink_separates_blank_sheet_from_text_page(tmp_path: Path):
+    import cv2
+    import fitz
+    import numpy as np
+    from lib.cv_grounding import analyze_page_image
+    from lib.page_repair import _page_ink_stats
+
+    def _make_aged_sheet(*, with_text: bool) -> Path:
+        img = np.full((1200, 900, 3), 255, dtype=np.uint8)
+        # Aged brown/grey paper (gray ≈ 165) inside a white scanner border
+        img[40:1160, 40:860] = (150, 166, 175)
+        if with_text:
+            for row in range(14):
+                y = 140 + row * 68
+                cv2.putText(
+                    img,
+                    f"Line {row + 1}: Tu Vi Dau So Kinh Nghiem",
+                    (110, y),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    1.0,
+                    (70, 75, 80),
+                    3,
+                    cv2.LINE_AA,
+                )
+        png = tmp_path / ("aged_text.png" if with_text else "aged_blank.png")
+        cv2.imwrite(str(png), img)
+        return png
+
+    blank_png = _make_aged_sheet(with_text=False)
+    text_png = _make_aged_sheet(with_text=True)
+
+    scaf_blank = analyze_page_image(blank_png, page_id=0, use_ocr=False)
+    assert scaf_blank["dark_ratio"] < 0.004
+    assert scaf_blank["tables"] == []
+    assert scaf_blank["lines"] == []
+
+    scaf_text = analyze_page_image(text_png, page_id=1, use_ocr=False)
+    assert scaf_text["dark_ratio"] >= 0.015
+    assert len(scaf_text["lines"]) >= 10
+
+    pdf_path = tmp_path / "aged_scan.pdf"
+    doc = fitz.open()
+    for png in (blank_png, text_png):
+        page = doc.new_page(width=595, height=842)
+        page.insert_image(page.rect, filename=str(png))
+    doc.save(str(pdf_path))
+    doc.close()
+
+    with fitz.open(pdf_path) as check_doc:
+        dr_blank, bands_blank = _page_ink_stats(check_doc.load_page(0))
+        dr_text, bands_text = _page_ink_stats(check_doc.load_page(1))
+    assert dr_blank < 0.004 and bands_blank == 0
+    assert dr_text >= 0.015 and bands_text >= 10
+
+
+

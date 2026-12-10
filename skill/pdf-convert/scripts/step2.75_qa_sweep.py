@@ -693,7 +693,7 @@ def run_qa(
         if (
             scaf_stats["ink_bands"] >= 12
             and scaf_stats["dark_ratio"] >= 0.045
-            and not figures
+            and not non_margin_ontology
             and not has_html_table
             and visible_body_chars < 65
         ):

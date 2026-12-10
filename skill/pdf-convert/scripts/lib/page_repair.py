@@ -355,7 +355,7 @@ def _clean_native_pdf_text(raw_text: str) -> tuple[str, int, bool, bool]:
 
 
 def _page_ink_stats(pdf_page: Any) -> tuple[float, int]:
-    """Fast 36-DPI inner-margin grayscale ink density + horizontal text-line band count (< 1.5 ms/page)."""
+    """Fast 36-DPI inner-margin background-adaptive ink density + horizontal text-line band count."""
     import fitz
 
     pix = pdf_page.get_pixmap(matrix=fitz.Matrix(0.5, 0.5), colorspace=fitz.csGRAY, alpha=False)
@@ -363,23 +363,40 @@ def _page_ink_stats(pdf_page: Any) -> tuple[float, int]:
         w, h = int(pix.width), int(pix.height)
         if w < 10 or h < 10:
             return 0.0, 0
-        x0, x1 = int(w * 0.06), max(int(w * 0.06) + 1, int(w * 0.94))
-        y0, y1 = int(h * 0.06), max(int(h * 0.06) + 1, int(h * 0.92))
+        x0, x1 = int(w * 0.08), max(int(w * 0.08) + 1, int(w * 0.92))
+        y0, y1 = int(h * 0.08), max(int(h * 0.08) + 1, int(h * 0.92))
         samples = pix.samples
         try:
             import numpy as np
 
             arr = np.frombuffer(samples, dtype=np.uint8).reshape((h, w))
-            inner = arr[y0:y1, x0:x1] < 200
+            sub = arr[y0:y1, x0:x1]
+            non_margin = sub[sub < 248]
+            bg = float(np.percentile(non_margin if non_margin.size > sub.size * 0.25 else sub, 75))
+            cutoff = min(200.0, max(50.0, bg - 35.0))
+            try:
+                import cv2
+
+                bw_local = cv2.adaptiveThreshold(
+                    sub, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 15, 18
+                )
+                inner = ((bw_local > 0) | (sub < max(40.0, cutoff - 25.0))) & (sub < cutoff)
+            except ImportError:
+                inner = sub < cutoff
             dark_ratio = float(inner.mean())
             row_dark = inner.mean(axis=1) > 0.015
             bands = int(np.sum(row_dark & ~np.concatenate(([False], row_dark[:-1]))))
             return dark_ratio, bands
         except ImportError:
-            dark = 0
             row_w = x1 - x0
             total = (y1 - y0) * row_w
             mv = memoryview(samples)
+            vals = [mv[yy * w + xx] for yy in range(y0, y1, 2) for xx in range(x0, x1, 2)]
+            non_margin_vals = [v for v in vals if v < 248]
+            sample_bg = sorted(non_margin_vals if len(non_margin_vals) > len(vals) * 0.25 else vals)
+            bg_py = sample_bg[int(len(sample_bg) * 0.75)] if sample_bg else 255
+            cutoff_py = min(200, max(50, bg_py - 35))
+            dark = 0
             bands = 0
             prev_active = False
             thresh = max(1, int(row_w * 0.015))
@@ -387,7 +404,7 @@ def _page_ink_stats(pdf_page: Any) -> tuple[float, int]:
                 row_off = yy * w
                 row_dark_px = 0
                 for xx in range(x0, x1):
-                    if mv[row_off + xx] < 200:
+                    if mv[row_off + xx] < cutoff_py:
                         row_dark_px += 1
                 dark += row_dark_px
                 active = row_dark_px > thresh
@@ -471,7 +488,8 @@ def audit_existing_pages(
                 _flag(global_pid, "empty_page")
                 continue
             if not has_figure_ontology:
-                if visible_body_chars < max(15, int(pdf_native_chars * 0.52)):
+                trunc_ratio = 0.38 if is_tcvn3 else 0.52
+                if visible_body_chars < max(15, int(pdf_native_chars * trunc_ratio)):
                     _flag(global_pid, "truncated_text")
                     continue
                 if not is_tcvn3 and visible_body_chars < int(pdf_native_chars * 0.75):
