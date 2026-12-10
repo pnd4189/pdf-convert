@@ -433,7 +433,7 @@ def audit_existing_pages(
         defect_counts[reason] = defect_counts.get(reason, 0) + 1
 
     scan_densities: list[float] = []
-    scan_candidates: list[tuple[int, int, bool, bool, bool]] = []
+    scan_candidates: list[tuple[int, int, bool, bool, bool, bool]] = []
     scan_step = max(1, total_source_pages // 35)
 
     for global_pid in range(total_source_pages):
@@ -484,7 +484,7 @@ def audit_existing_pages(
             has_figure_ontology = bool(ont_kinds & {"figure", "diagram"})
 
         if pdf_native_chars >= 30 and not is_ctrl_mojibake:
-            if visible_body_chars == 0 and not has_non_margin_ontology:
+            if visible_body_chars == 0 and (not has_non_margin_ontology or pdf_native_chars >= 200):
                 _flag(global_pid, "empty_page")
                 continue
             if not has_figure_ontology:
@@ -504,6 +504,14 @@ def audit_existing_pages(
             continue
 
         # Scanned / corrupt-font / blank page path (pure pixel geometry, zero external OCR)
+        raw_pdf_non_ws = len(re.sub(r"\s+", "", raw_pdf_text))
+        raw_md_chars = extract_visible_body_chars(raw_md)
+        is_wm_only_marginalia = (
+            not is_ctrl_mojibake
+            and raw_pdf_non_ws >= 10
+            and pdf_native_chars == 0
+            and raw_md_chars >= 10
+        )
         if visible_body_chars >= 120 and not has_figure_ontology and not has_html_table:
             if len(scan_densities) < 35 and (global_pid % scan_step == 0):
                 dr_s, _ = _page_ink_stats(pdf_page)
@@ -511,16 +519,19 @@ def audit_existing_pages(
                     scan_densities.append(visible_body_chars / dr_s)
         if not has_figure_ontology and (visible_body_chars == 0 or (not has_html_table and visible_body_chars < 380)):
             scan_candidates.append(
-                (global_pid, visible_body_chars, has_non_margin_ontology, has_figure_ontology, has_html_table)
+                (global_pid, visible_body_chars, has_non_margin_ontology, has_figure_ontology, has_html_table, is_wm_only_marginalia)
             )
         else:
             salvaged_pids.append(global_pid)
 
     med_chars_per_ink = float(median(scan_densities)) if len(scan_densities) >= 5 else None
-    for global_pid, vis_chars, has_non_margin_ont, _has_fig, has_tbl in scan_candidates:
+    for global_pid, vis_chars, has_non_margin_ont, _has_fig, has_tbl, is_wm_only in scan_candidates:
         pdf_page = pdf_doc.load_page(global_pid)
         dark_ink, ink_bands = _page_ink_stats(pdf_page)
         if vis_chars == 0 and not has_non_margin_ont:
+            if is_wm_only and dark_ink < 0.045 and ink_bands <= 8:
+                salvaged_pids.append(global_pid)
+                continue
             if dark_ink >= 0.004 or ink_bands >= 2:
                 _flag(global_pid, "empty_page")
                 continue

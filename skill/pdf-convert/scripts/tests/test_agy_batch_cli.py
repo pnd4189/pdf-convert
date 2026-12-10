@@ -620,4 +620,95 @@ def test_aged_paper_adaptive_ink_separates_blank_sheet_from_text_page(tmp_path: 
     assert dr_text >= 0.015 and bands_text >= 10
 
 
+def test_visual_keyword_qa_gated_by_cv_visual_signal(tmp_path: Path):
+    import hashlib
+    import importlib.util
+
+    qa_path = Path(__file__).resolve().parents[1] / "step2.75_qa_sweep.py"
+    spec = importlib.util.spec_from_file_location("qa_mod", qa_path)
+    qa_mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(qa_mod)
+
+    md_dir = tmp_path / "md"
+    md_dir.mkdir()
+    png = tmp_path / "page_0.png"
+    png.write_bytes(b"fake-png-bytes")
+    png_sha = hashlib.sha256(png.read_bytes()).hexdigest()
+    scaf_path = tmp_path / "page_0.scaffold.json"
+    render_manifest = tmp_path / "render_manifest.json"
+    render_manifest.write_text(
+        json.dumps({
+            "rendered_pages": [{
+                "page_id": 0,
+                "png_path": str(png),
+                "png_sha256": png_sha,
+                "scaffold_path": str(scaf_path),
+            }]
+        }),
+        encoding="utf-8",
+    )
+    manifest_path = tmp_path / "native_manifest.json"
+    manifest_path.write_text(
+        json.dumps({"safe_pdf": True, "pages": [1], "render_manifest": str(render_manifest)}),
+        encoding="utf-8",
+    )
+    (md_dir / "page_0.md").write_text(
+        f"<!-- VISION_SOURCE: {png} sha256={png_sha} -->\n"
+        "<a id='0-0' box='[0.10, 0.10, 0.90, 0.85]'></a>\n"
+        "Lời nói đầu: Tử vi tứ hóa là đường thẳng, xem như hình dưới ở trang sau để đối chiếu toàn bộ.\n",
+        encoding="utf-8",
+    )
+
+    # Pure prose page (no visual blobs, no tables, no diagonal overlays): must PASS under soft_policy=reject
+    scaf_path.write_text(json.dumps({"text_source": "pdf_native", "lines": [], "tables": [], "visual_blobs": []}), encoding="utf-8")
+    rep_clean = qa_mod.run_qa(str(md_dir), str(manifest_path), soft_policy="reject")
+    assert rep_clean["overall_status"] == "PASS", rep_clean
+
+    # Same prose WITH an actual large visual blob in CV scaffold: must still reject missing figure ontology
+    scaf_path.write_text(
+        json.dumps({"text_source": "pdf_native", "lines": [], "tables": [], "visual_blobs": [{"box": [0.1, 0.2, 0.7, 0.6]}]}),
+        encoding="utf-8",
+    )
+    rep_blob = qa_mod.run_qa(str(md_dir), str(manifest_path), soft_policy="reject")
+    assert rep_blob["overall_status"] == "SOFT_REJECT", rep_blob
+
+
+def test_audit_flags_dense_native_page_masked_by_watermark_figure_and_salvages_wm_only_divider(tmp_path: Path):
+    import fitz
+    from lib.page_repair import audit_existing_pages
+
+    pdf_path = tmp_path / "wm_cases.pdf"
+    doc = fitz.open()
+    # Page 0: dense native digital prose (300+ chars) whose old JSON only kept a watermark figure tag
+    p0 = doc.new_page(width=595, height=842)
+    for i in range(12):
+        p0.insert_text((72, 90 + i * 24), f"Muc luc chuong {i + 1}: noi dung sach tu vi co hoc chi tiet day du trang {i + 10}", fontsize=11)
+    # Page 1: watermark-only divider with faint emblem (small dark circle < 0.045 ink)
+    p1 = doc.new_page(width=595, height=842)
+    p1.insert_text((72, 60), "Khosachquy.com   khamthientuhoa.com", fontsize=11)
+    p1.draw_circle((297, 420), 45, color=(0.5, 0.5, 0.5), width=2)
+    doc.save(str(pdf_path))
+    doc.close()
+
+    existing = {
+        0: {
+            "is_gen2": False,
+            "raw_md": "<:: Large circular background watermark emblem : figure ::>",
+            "blocks": None,
+        },
+        1: {
+            "is_gen2": True,
+            "raw_md": "Khosachquy.com\n\nkhamthientuhoa.com",
+            "blocks": [{"type": "marginalia"}, {"type": "marginalia"}],
+        },
+    }
+    with fitz.open(pdf_path) as check_doc:
+        audit = audit_existing_pages(existing, check_doc, 2)
+    assert audit["defects_by_page_1based"].get(1) == "empty_page"
+    assert 2 not in audit["defects_by_page_1based"]
+    assert 1 in audit["salvaged_pids"]
+
+
+
 

@@ -724,7 +724,13 @@ def run_qa(
                 f"[CRITICAL] CV phát hiện vùng đồ họa/logo/con dấu lớn ({scaffold_large_blobs} vùng) "
                 "nhưng trang chưa có ontology `<:: ... : figure/logo/attestation ::>`."
             )
-        if VISUAL_KEYWORD_RE.search(content) and not figures and not has_html_table:
+        has_cv_visual_signal = (
+            scaf_data is None
+            or scaffold_large_blobs > 0
+            or bool(page_candidates)
+            or scaffold_needs_figure
+        )
+        if VISUAL_KEYWORD_RE.search(content) and has_cv_visual_signal and not figures and not has_html_table:
             issues.append(
                 "[CRITICAL] Nội dung nhắc tới hình/đồ/sơ đồ/biểu đồ nhưng thiếu ontology "
                 "`<:: mô tả chi tiết : figure ::>`."
