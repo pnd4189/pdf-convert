@@ -12,6 +12,7 @@ import math
 import os
 import re
 import tempfile
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -244,7 +245,8 @@ class _TableGridParser(HTMLParser):
 
 
 def _norm_tokens(text: str) -> set[str]:
-    cleaned = re.sub(r"[^\w]+", " ", text.lower(), flags=re.UNICODE).strip()
+    norm = unicodedata.normalize("NFC", text)
+    cleaned = re.sub(r"[^\w]+", " ", norm.lower(), flags=re.UNICODE).strip()
     return {tok for tok in cleaned.split() if tok}
 
 

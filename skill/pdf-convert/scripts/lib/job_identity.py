@@ -133,7 +133,18 @@ def safe_slug(value: str, limit: int = 48) -> str:
     normalized = unicodedata.normalize("NFKD", value.replace("đ", "d").replace("Đ", "D"))
     ascii_value = "".join(c for c in normalized if not unicodedata.combining(c))
     slug = re.sub(r"[^A-Za-z0-9]+", "-", ascii_value).strip("-").lower()
-    return (slug or "document")[:limit]
+    if not slug:
+        return "document"[:limit]
+    if len(slug) <= limit:
+        return slug
+    if limit >= 20:
+        tail_len = min(14, max(6, limit // 4))
+        head_len = max(1, limit - tail_len - 1)
+        head = slug[:head_len].rstrip("-")
+        tail = slug[-tail_len:].lstrip("-")
+        combined = f"{head}-{tail}".strip("-") if (head and tail) else slug[:limit].strip("-")
+        return (combined or "document")[:limit].strip("-") or "document"[:limit]
+    return slug[:limit].strip("-") or "document"[:limit]
 
 
 def make_job_id(source: dict, slug: str, policy_fingerprint: str) -> str:

@@ -11,11 +11,16 @@ resolved dynamically via `swarm(action="models", all=True)` + `lib/model_selecto
 `/pdf-convert` uses the recycled micro-worker protocol documented in `SKILL.md`.
 """
 
+import asyncio
 import json
+import os
 import shlex
+import sys
+import time
 from pathlib import Path
 
-VENV = str(Path.home() / ".claude/skills/.venv/bin/python3")
+VENV_CANDIDATE = Path.home() / ".claude/skills/.venv/bin/python3"
+PYTHON_EXE = str(VENV_CANDIDATE) if VENV_CANDIDATE.is_file() else sys.executable
 CLI = str(Path(__file__).resolve().parent / "agy_batch_cli.py")
 
 state_root = str(args["state_root"])
@@ -37,17 +42,66 @@ SLICE_SCHEMA = {
 
 pages_done = 0
 books_done = 0
+_cli_seq = 0
+
+
+def _parse_json_output(raw: str, subcmd: str) -> dict:
+    start = raw.find("{")
+    end = raw.rfind("}")
+    if start < 0 or end < start:
+        raise RuntimeError(f"agy_batch_cli {subcmd} returned non-JSON output: {raw[:400]}")
+    return json.loads(raw[start : end + 1])
 
 
 async def _run_cli(sub_args):
-    cmd = " ".join(shlex.quote(str(x)) for x in [VENV, CLI, *sub_args])
-    out = await call_tool("run_command", CommandLine=cmd, WaitMsBeforeAsync=10000, toolSummary=f"pdf-convert {sub_args[0]}")
-    # Extract the JSON object from run_command output
-    start = out.find("{")
-    end = out.rfind("}")
-    if start < 0 or end < start:
-        raise RuntimeError(f"agy_batch_cli {sub_args[0]} returned non-JSON output: {out[:400]}")
-    return json.loads(out[start : end + 1])
+    global _cli_seq
+    _cli_seq += 1
+    sr_path = Path(state_root).expanduser().resolve()
+    sr_path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    res_file = sr_path / f".wf-cli-{os.getpid()}-{_cli_seq}.json"
+    res_file.unlink(missing_ok=True)
+    full_args = [*map(str, sub_args), "--json-out", str(res_file)]
+    try:
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                PYTHON_EXE,
+                CLI,
+                *full_args,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout_b, stderr_b = await proc.communicate()
+            out_txt = stdout_b.decode("utf-8", errors="replace")
+            err_txt = stderr_b.decode("utf-8", errors="replace")
+            if res_file.is_file():
+                payload = json.loads(res_file.read_text(encoding="utf-8"))
+                if proc.returncode != 0:
+                    raise RuntimeError(
+                        f"agy_batch_cli {sub_args[0]} exited {proc.returncode}: {payload.get('error') or err_txt[:300]}"
+                    )
+                return payload
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"agy_batch_cli {sub_args[0]} exited {proc.returncode}: {(err_txt or out_txt)[:400]}"
+                )
+            return _parse_json_output(out_txt, str(sub_args[0]))
+        except (PermissionError, OSError):
+            # Sandboxed fallback: invoke via run_command and wait cleanly for atomic --json-out file
+            cmd = " ".join(shlex.quote(x) for x in [PYTHON_EXE, CLI, *full_args])
+            out = await call_tool(
+                "run_command",
+                CommandLine=cmd,
+                WaitMsBeforeAsync=10000,
+                toolSummary=f"pdf-convert {sub_args[0]}",
+            )
+            deadline = time.monotonic() + 600.0
+            while not res_file.is_file() and time.monotonic() < deadline:
+                await asyncio.sleep(1.0)
+            if res_file.is_file():
+                return json.loads(res_file.read_text(encoding="utf-8"))
+            return _parse_json_output(out, str(sub_args[0]))
+    finally:
+        res_file.unlink(missing_ok=True)
 
 
 phase("Convert Slices")
@@ -110,9 +164,11 @@ while True:
         "--model-used", f"workflow:{tier}",
     ])
     pages_done += len(commit.get("promoted_pages") or [])
-    if commit.get("book_complete"):
+    if commit.get("status") == "book_failed":
+        log(f"BOOK FAILED (isolated, progress preserved): {job['book_name']} — {commit.get('error')}")
+    elif commit.get("book_complete"):
         books_done += 1
-        log(f"BOOK DONE: {commit.get('final_output')} (temp_bytes={commit.get('temp_bytes')})")
+        log(f"BOOK DONE: {commit.get('final_output')} (md={commit.get('final_md')}, temp_bytes={commit.get('temp_bytes')})")
     elif commit.get("escalated_to_heavy"):
         log(f"QA escalated page(s) {commit['escalated_to_heavy']} from fast_vision -> heavy_vision")
 

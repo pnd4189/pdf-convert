@@ -23,12 +23,14 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
 from typing import Any
+import unicodedata
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
@@ -157,24 +159,105 @@ def _discover_pdfs(target: Path, *, is_file: bool, recursive: bool, order: str) 
     return pdfs
 
 
+def _emit_json(
+    payload: dict[str, Any],
+    json_out: Path | None = None,
+    *,
+    indent: int | None = 2,
+    print_stdout: bool = True,
+) -> None:
+    if json_out is not None:
+        write_json_atomic(json_out.expanduser().resolve(), payload)
+    if print_stdout:
+        print(json.dumps(payload, ensure_ascii=False, indent=indent))
+
+
+def _check_writable_output_dir(output_dir: Path) -> str | None:
+    resolved = output_dir.resolve(strict=False)
+    anc = resolved
+    while not anc.exists() and anc.parent != anc:
+        anc = anc.parent
+    anc_str = str(anc)
+    try:
+        best_mp, best_opts = "", ""
+        for line in Path("/proc/mounts").read_text(encoding="utf-8", errors="ignore").splitlines():
+            parts = line.split()
+            if len(parts) < 4:
+                continue
+            mp = parts[1].replace("\\040", " ")
+            if anc_str == mp or anc_str.startswith(mp.rstrip("/") + "/"):
+                if len(mp) > len(best_mp):
+                    best_mp, best_opts = mp, parts[3]
+        if best_mp and "ro" in best_opts.split(","):
+            return (
+                f"output_dir resides on a read-only mount ({best_mp}): {output_dir} "
+                "— pass --output-dir on a writable path"
+            )
+    except OSError:
+        pass
+    if not os.access(anc, os.W_OK | os.X_OK):
+        return f"output_dir is not writable: {output_dir} (parent {anc} lacks write permission)"
+    return None
+
+
+def _fast_stat_head_tail_sha256(path: Path, size_b: int, mtime_ns: int) -> str:
+    """Fast bounded fingerprint (<= 128 KiB read) for uncached --dry-run planning on FUSE."""
+    h = hashlib.sha256()
+    h.update(f"dry-run:{size_b}:{mtime_ns}:".encode("utf-8"))
+    with path.open("rb") as handle:
+        h.update(handle.read(65536))
+        if size_b > 65536:
+            handle.seek(max(65536, size_b - 65536))
+            h.update(handle.read(65536))
+    return h.hexdigest()
+
+
+def _stem_component(text: str, limit: int) -> str:
+    ascii_slug = safe_slug(text, limit)
+    if ascii_slug != "document" or not any(ch.isalnum() for ch in text):
+        return ascii_slug
+    norm = unicodedata.normalize("NFC", text)
+    cleaned = re.sub(r"[^\w]+", "-", norm, flags=re.UNICODE).strip("-")
+    if not cleaned:
+        return "document"
+    if len(cleaned) > limit and limit >= 20:
+        tail_len = min(14, max(6, limit // 4))
+        head_len = max(1, limit - tail_len - 1)
+        head = cleaned[:head_len].rstrip("-")
+        tail = cleaned[-tail_len:].lstrip("-")
+        cleaned = f"{head}-{tail}".strip("-") if (head and tail) else cleaned[:limit].strip("-")
+    return cleaned[:limit].strip("-") or "document"
+
+
 def _book_output_stem(source: Path, root: Path | None, used_stems: set[str], digest: str) -> str:
     rel = source.relative_to(root) if (root is not None and source.is_relative_to(root)) else Path(source.name)
-    parts = [safe_slug(p, 24) for p in rel.parent.parts] + [safe_slug(source.stem, 48)]
+    parts = [_stem_component(p, 24) for p in rel.parent.parts] + [_stem_component(source.stem, 64)]
     candidate = "__".join(p for p in parts if p) or "document"
-    candidate = candidate[:64]
+    if len(candidate) > 80:
+        head = candidate[:65].rstrip("-_")
+        tail = candidate[-14:].lstrip("-_")
+        candidate = (f"{head}-{tail}" if (head and tail) else candidate[:80])[:80].strip("-_") or "document"
     if candidate in used_stems:
-        candidate = f"{candidate[:55]}-{digest[:8]}"
+        candidate = f"{candidate[:71].rstrip('-_')}-{digest[:8]}"
     used_stems.add(candidate)
     return candidate
 
 
-def _verified_book_complete(entry: dict[str, Any], source_sha256: str, source_pages: int) -> bool:
+def _verified_book_complete(
+    entry: dict[str, Any],
+    source_sha256: str,
+    source_pages: int,
+    *,
+    output_dir: Path | None = None,
+) -> bool:
     if entry.get("status") != "complete" or entry.get("source_sha256") != source_sha256:
         return False
     out_raw = entry.get("final_output")
     if not out_raw:
         return False
     out_path = Path(str(out_raw))
+    if output_dir is not None and out_path.parent.resolve() != output_dir.resolve():
+        return False
     if not out_path.is_file() or out_path.is_symlink():
         return False
     return source_pages > 0 and output_page_count(out_path) >= int(source_pages * COVERAGE_FLOOR)
@@ -237,6 +320,21 @@ def _cleanup_book_temps(state_root: Path, doc_key: str) -> None:
             shutil.rmtree(target, ignore_errors=True)
     staged = state_root / "stage" / f"{doc_key}.pdf"
     staged.unlink(missing_ok=True)
+
+
+def _cleanup_failed_book_binaries(state_root: Path, doc_key: str) -> None:
+    """Release heavy binary temps (stage + split PDFs) on failure while preserving OCR progress in part-work."""
+    split_target = state_root / "split-work" / doc_key
+    if split_target.exists() and not split_target.is_symlink():
+        shutil.rmtree(split_target, ignore_errors=True)
+    staged = state_root / "stage" / f"{doc_key}.pdf"
+    staged.unlink(missing_ok=True)
+
+    part_work_doc = state_root / "part-work" / doc_key
+    if part_work_doc.exists() and not part_work_doc.is_symlink():
+        has_progress = any(part_work_doc.rglob("part-*.json")) or any(part_work_doc.rglob("page_*.md"))
+        if not has_progress:
+            shutil.rmtree(part_work_doc, ignore_errors=True)
 
 
 def _is_likely_clean_digital_page(pdf_doc: Any, page_index: int) -> bool:
@@ -420,6 +518,13 @@ def _build_slice_prompt(
     scaffolds: list[dict[str, Any]],
 ) -> str:
     template = (SCRIPT_DIR / "ade_prompt_vision.txt").read_text(encoding="utf-8")
+    is_contiguous = bool(source_pages) and source_pages == list(range(min(source_pages), max(source_pages) + 1))
+    if not is_contiguous:
+        exact_list = ", ".join(str(p) for p in source_pages)
+        template = template.replace(
+            "source pages (1-based, inclusive): __SOURCE_START__..__SOURCE_END__",
+            f"source pages (1-based, exact list): {exact_list}",
+        )
     replacements = {
         "__SLICE_ID__": slice_id,
         "__SOURCE_START__": str(min(source_pages)),
@@ -438,11 +543,12 @@ def _build_slice_prompt(
 
 
 def _promote_single_part_output(part_json: Path, final_json: Path, *, export_v1: bool) -> dict[str, Any]:
-    """Promote LandingAI Gen2 (.ade_v2.json) as default primary <book>.json + optional legacy .ade_v1.json."""
+    """Promote LandingAI Gen2 (.ade_v2.json) as default primary <book>.json + <book>.md + optional .ade_v1.json."""
     out_dir = final_json.parent
     out_dir.mkdir(parents=True, exist_ok=True)
     stem, src_stem, src_dir = final_json.stem, part_json.stem, part_json.parent
     final_prov = out_dir / f"{stem}.provenance.json"
+    final_md = out_dir / f"{stem}.md"
     final_v1 = out_dir / f"{stem}.ade_v1.json"
     src_prov = src_dir / f"{src_stem}.provenance.json"
     src_v2 = src_dir / f"{src_stem}.ade_v2.json"
@@ -450,11 +556,15 @@ def _promote_single_part_output(part_json: Path, final_json: Path, *, export_v1:
     if not src_v2.is_file():
         raise StitchError(f"missing LandingAI Gen2 artifact for single-part promote: {src_v2}")
 
+    v2_data = json.loads(src_v2.read_text(encoding="utf-8"))
+    md_text = str(v2_data.get("markdown") or "")
+
     v1_written: str | None = None
     if export_v1:
         _copy_atomic(part_json, final_v1)
         v1_written = str(final_v1)
     _copy_atomic(src_v2, final_json)
+    _write_text_atomic(final_md, md_text)
     if src_prov.is_file():
         prov = json.loads(src_prov.read_text(encoding="utf-8"))
         prov["schema_version"] = "ade_landing_ai_v2_structure"
@@ -462,6 +572,7 @@ def _promote_single_part_output(part_json: Path, final_json: Path, *, export_v1:
         write_json_atomic(final_prov, prov)
     return {
         "output_json": str(final_json),
+        "output_md": str(final_md),
         "provenance_json": str(final_prov) if final_prov.is_file() else None,
         "ade_v2_json": str(final_json),
         "ade_v1_json": v1_written,
@@ -502,7 +613,12 @@ def _finalize_part(
     resume_path = part_dir / "resume.json"
 
     is_single_part = len(entry["parts"]) == 1
-    part_sha = str(entry["source_sha256"]) if is_single_part else sha256_file(part_pdf)
+    part_sha = (
+        str(entry["source_sha256"])
+        if is_single_part
+        else str(active_part.get("sha256") or sha256_file(part_pdf))
+    )
+    active_part["sha256"] = part_sha
     source_name = str(entry["source_basename"]) if is_single_part else part_pdf.name
     rendered_all = [resume["pages"][str(i)]["binding"] for i in range(p_count)]
     models_used = sorted({str(resume["pages"][str(i)].get("model_used", "agy-native")) for i in range(p_count)})
@@ -558,6 +674,9 @@ def _finalize_part(
     shutil.rmtree(canonical_scaf, ignore_errors=True)
     final_manifest_path.unlink(missing_ok=True)
     resume_path.unlink(missing_ok=True)
+    split_work_root = (state_root / "split-work").resolve()
+    if not is_single_part and part_pdf.is_file() and split_work_root in part_pdf.resolve().parents:
+        part_pdf.unlink(missing_ok=True)
     return True, None
 
 
@@ -571,7 +690,7 @@ def _finalize_book(
 ) -> tuple[bool, str | None, str | None, str | None]:
     """Promote single-part output or stitch multi-part book (LandingAI Gen2 default), then wipe all book temp files."""
     doc_key = str(entry["doc_key"])
-    out_dir = Path(state["output_dir"])
+    out_dir = Path(str(entry.get("output_dir") or state["output_dir"]))
     out_stem = str(entry["output_stem"])
     final_json = out_dir / f"{out_stem}.json"
     try:
@@ -581,6 +700,7 @@ def _finalize_book(
             )
             pages_final = res["pages_present"]
             final_v1 = res["ade_v1_json"]
+            final_md = res["output_md"]
         else:
             stitched = stitch_part_artifacts(
                 entry["parts"],
@@ -598,9 +718,11 @@ def _finalize_book(
             )
             pages_final = int(stitched["metadata"]["page_count"])
             final_v1 = stitched["ade_v1_json"]
+            final_md = stitched["output_md"]
 
         entry["status"] = "complete"
         entry["final_output"] = str(final_json)
+        entry["final_md"] = final_md
         entry["final_v1"] = final_v1
         entry["schema_version"] = "ade_landing_ai_v2_structure"
         entry["pages_present"] = pages_final
@@ -612,7 +734,7 @@ def _finalize_book(
         err = f"final stitch/promote failed: {exc}"[:300]
         entry["status"] = "failed"
         entry["error"] = err
-        _cleanup_book_temps(state_root, doc_key)
+        _cleanup_failed_book_binaries(state_root, doc_key)
         return False, None, None, err
 
 
@@ -620,12 +742,16 @@ def cmd_plan(args: argparse.Namespace) -> int:
     state_root = Path(args.state_root).expanduser().resolve()
     output_dir = Path(args.output_dir).expanduser().resolve()
     _check_non_overlapping(state_root, output_dir)
+    ro_err = _check_writable_output_dir(output_dir)
+    if ro_err:
+        _emit_json({"error": ro_err}, args.json_out)
+        return 1
 
     target = Path(args.file or args.folder).expanduser()
     is_file = bool(args.file)
     pdfs = _discover_pdfs(target, is_file=is_file, recursive=args.recursive, order=args.order)
     if not pdfs:
-        print(json.dumps({"error": f"no PDF files found under {target}"}))
+        _emit_json({"error": f"no PDF files found under {target}"}, args.json_out)
         return 1
     folder_root = None if is_file else target.resolve()
 
@@ -634,7 +760,33 @@ def cmd_plan(args: argparse.Namespace) -> int:
     def _run_plan() -> dict[str, Any]:
         state = _load_state(state_path)
         docs_map = state["documents"]
-        used_stems = {str(d["output_stem"]) for d in docs_map.values() if isinstance(d, dict) and d.get("output_stem")}
+        out_dir_resolved = output_dir.resolve()
+        fallback_out_raw = state.get("output_dir")
+
+        stat_cache: dict[tuple[str, int, int], tuple[str, int]] = {}
+        used_stems: set[str] = set()
+        for d in docs_map.values():
+            if not isinstance(d, dict):
+                continue
+            src_k = d.get("source")
+            sha_k = d.get("source_sha256")
+            b_k = d.get("source_bytes")
+            m_k = d.get("source_mtime_ns")
+            p_k = d.get("source_pages")
+            if (
+                isinstance(src_k, str)
+                and isinstance(sha_k, str)
+                and len(sha_k) == 64
+                and isinstance(b_k, int)
+                and isinstance(m_k, int)
+                and isinstance(p_k, int)
+                and p_k > 0
+            ):
+                stat_cache[(src_k, b_k, m_k)] = (sha_k, p_k)
+            if d.get("output_stem"):
+                d_out_raw = d.get("output_dir") or fallback_out_raw
+                if d_out_raw and Path(str(d_out_raw)).resolve() == out_dir_resolved:
+                    used_stems.add(str(d["output_stem"]))
 
         plan_items: list[dict[str, Any]] = []
         order_keys: list[str] = []
@@ -645,9 +797,19 @@ def cmd_plan(args: argparse.Namespace) -> int:
 
         for idx, pdf in enumerate(pdfs, start=1):
             try:
-                pages = inspect_pdf_page_count(pdf)
-                digest = sha256_file(pdf)
-                size_b = pdf.stat().st_size
+                st = pdf.stat()
+                size_b = int(st.st_size)
+                mtime_ns = int(st.st_mtime_ns)
+                cached = stat_cache.get((str(pdf), size_b, mtime_ns))
+                if cached is not None:
+                    digest, pages = cached
+                else:
+                    pages = inspect_pdf_page_count(pdf)
+                    digest = (
+                        _fast_stat_head_tail_sha256(pdf, size_b, mtime_ns)
+                        if args.dry_run
+                        else sha256_file(pdf)
+                    )
             except Exception as exc:
                 unreadable += 1
                 err_key = f"unreadable-{safe_slug(pdf.stem, 32)}-{idx}"
@@ -657,6 +819,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
                         "doc_key": err_key,
                         "source": str(pdf),
                         "source_basename": pdf.name,
+                        "output_dir": str(output_dir),
                         "status": "failed",
                         "error": f"unreadable PDF: {exc}"[:300],
                         "updated_at": time.time(),
@@ -667,9 +830,12 @@ def cmd_plan(args: argparse.Namespace) -> int:
             doc_key = f"{safe_slug(pdf.stem, 32)}-{digest[:12]}"
             order_keys.append(doc_key)
             existing = docs_map.get(doc_key) or {}
-            done = _verified_book_complete(existing, digest, pages)
+            done = _verified_book_complete(existing, digest, pages, output_dir=output_dir)
             n_parts = 1 if pages <= args.max_pages_per_part else math.ceil(pages / args.max_pages_per_part)
             prev_status = existing.get("status")
+            existing_out_raw = existing.get("output_dir") or fallback_out_raw
+            same_out_dir = bool(existing_out_raw and Path(str(existing_out_raw)).resolve() == out_dir_resolved)
+
             if done:
                 already_complete += 1
                 st_label = "already_complete"
@@ -680,8 +846,11 @@ def cmd_plan(args: argparse.Namespace) -> int:
                 pending_pages += pages
                 st_label = "pending"
                 if not args.dry_run:
-                    out_stem = str(existing.get("output_stem") or _book_output_stem(pdf, folder_root, used_stems, digest))
-                    new_status = "running" if prev_status == "running" else "pending"
+                    if same_out_dir and existing.get("output_stem"):
+                        out_stem = str(existing["output_stem"])
+                    else:
+                        out_stem = _book_output_stem(pdf, folder_root, used_stems, digest)
+                    new_status = "running" if (prev_status == "running" and same_out_dir) else "pending"
                     updated_doc = {
                         **existing,
                         "doc_key": doc_key,
@@ -689,14 +858,54 @@ def cmd_plan(args: argparse.Namespace) -> int:
                         "source_basename": pdf.name,
                         "source_sha256": digest,
                         "source_bytes": size_b,
+                        "source_mtime_ns": mtime_ns,
                         "source_pages": pages,
+                        "output_dir": str(output_dir),
                         "output_stem": out_stem,
                         "status": new_status,
                         "updated_at": time.time(),
                     }
+                    if not same_out_dir:
+                        updated_doc.pop("final_output", None)
+                        updated_doc.pop("final_md", None)
+                        updated_doc.pop("final_v1", None)
+                        if prev_status == "complete":
+                            updated_doc.pop("parts", None)
                     if args.retry_failed and prev_status == "failed":
                         updated_doc.pop("error", None)
-                        updated_doc.pop("parts", None)
+                        prev_parts = updated_doc.get("parts")
+                        if isinstance(prev_parts, list) and prev_parts:
+                            preserved_parts: list[dict[str, Any]] = []
+                            for p in prev_parts:
+                                if not isinstance(p, dict):
+                                    continue
+                                p_copy = dict(p)
+                                out_j = p_copy.get("output_json")
+                                if p_copy.get("status") == "complete" and out_j and Path(str(out_j)).is_file():
+                                    preserved_parts.append(p_copy)
+                                else:
+                                    p_copy["status"] = "pending"
+                                    p_copy["output_json"] = None
+                                    preserved_parts.append(p_copy)
+                                    p_idx_i = int(p_copy.get("part_index", 1))
+                                    r_path = (
+                                        state_root / "part-work" / doc_key / f"part-{p_idx_i:04d}" / "resume.json"
+                                    )
+                                    if r_path.is_file():
+                                        res_data = _load_part_resume(r_path, int(p_copy.get("page_count", 0)))
+                                        esc = {int(x) for x in res_data.get("escalated_pages", [])}
+                                        for pid_s in (res_data.get("page_attempts") or {}).keys():
+                                            if pid_s not in (res_data.get("pages") or {}):
+                                                esc.add(int(pid_s))
+                                        res_data["escalated_pages"] = sorted(esc)
+                                        res_data["page_attempts"] = {}
+                                        write_json_atomic(r_path, res_data)
+                            if preserved_parts:
+                                updated_doc["parts"] = preserved_parts
+                            else:
+                                updated_doc.pop("parts", None)
+                        else:
+                            updated_doc.pop("parts", None)
                     docs_map[doc_key] = updated_doc
             plan_items.append({
                 "doc_key": doc_key,
@@ -750,7 +959,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
             finally:
                 fcntl.flock(lk.fileno(), fcntl.LOCK_UN)
 
-    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    _emit_json(summary, args.json_out)
     return 0
 
 
@@ -793,12 +1002,12 @@ def cmd_next_slice(args: argparse.Namespace) -> int:
             if args.max_pages > 0 and args.pages_done_this_run >= args.max_pages:
                 state["runner_status"] = "paused_limit"
                 _save_state(state_path, state)
-                print(json.dumps({"status": "limit_reached", "reason": f"max_pages={args.max_pages}", "temp_bytes": _temp_bytes(state_root)}))
+                _emit_json({"status": "limit_reached", "reason": f"max_pages={args.max_pages}", "temp_bytes": _temp_bytes(state_root)}, args.json_out, indent=None)
                 return 0
             if args.max_books > 0 and args.books_done_this_run >= args.max_books:
                 state["runner_status"] = "paused_limit"
                 _save_state(state_path, state)
-                print(json.dumps({"status": "limit_reached", "reason": f"max_books={args.max_books}", "temp_bytes": _temp_bytes(state_root)}))
+                _emit_json({"status": "limit_reached", "reason": f"max_books={args.max_books}", "temp_bytes": _temp_bytes(state_root)}, args.json_out, indent=None)
                 return 0
 
             free_disk = shutil.disk_usage(state_root).free
@@ -806,7 +1015,7 @@ def cmd_next_slice(args: argparse.Namespace) -> int:
                 state["runner_status"] = "error"
                 state["last_error"] = f"insufficient disk space ({free_disk // 1024**3} GiB free)"
                 _save_state(state_path, state)
-                print(json.dumps({"status": "error", "error": state["last_error"]}))
+                _emit_json({"status": "error", "error": state["last_error"]}, args.json_out, indent=None)
                 return 1
 
             opts = state.get("options") or {}
@@ -834,12 +1043,16 @@ def cmd_next_slice(args: argparse.Namespace) -> int:
                     failed_n = sum(1 for d in active_docs if d.get("status") == "failed")
                     state["runner_status"] = "complete_with_failures" if failed_n else "complete"
                     _save_state(state_path, state)
-                    print(json.dumps({"status": "done", "failed_books": failed_n, "temp_bytes": _temp_bytes(state_root)}))
+                    _emit_json({"status": "done", "failed_books": failed_n, "temp_bytes": _temp_bytes(state_root)}, args.json_out, indent=None)
                     return 0
 
                 entry = docs[chosen_key]
                 src_pdf = Path(entry["source"])
-                if _verified_book_complete(entry, entry["source_sha256"], int(entry["source_pages"])):
+                entry_out_raw = entry.get("output_dir") or state.get("output_dir")
+                entry_out_dir = Path(str(entry_out_raw)) if entry_out_raw else None
+                if _verified_book_complete(
+                    entry, entry["source_sha256"], int(entry["source_pages"]), output_dir=entry_out_dir
+                ):
                     entry["status"] = "complete"
                     _cleanup_book_temps(state_root, chosen_key)
                     _save_state(state_path, state)
@@ -848,22 +1061,48 @@ def cmd_next_slice(args: argparse.Namespace) -> int:
                 try:
                     work_source = _stage_source_if_needed(src_pdf, state_root / "stage", chosen_key, force_stage=stage_local)
                     parts = entry.get("parts")
-                    if not parts:
-                        parts = split_pdf_lossless(
+                    need_resplit = (not parts) or any(
+                        p.get("status") != "complete" and not Path(str(p.get("path") or "")).is_file()
+                        for p in parts
+                    )
+                    if need_resplit:
+                        fresh_parts = split_pdf_lossless(
                             work_source,
                             state_root / "split-work" / chosen_key,
                             max_pages_per_part=max_pages_part,
                         )
-                        for p in parts:
-                            p["status"] = "pending"
-                            p["output_json"] = None
-                        entry["parts"] = parts
+                        old_by_idx = {
+                            int(p["part_index"]): p
+                            for p in (parts or [])
+                            if isinstance(p, dict) and "part_index" in p
+                        }
+                        merged_parts: list[dict[str, Any]] = []
+                        for fp in fresh_parts:
+                            old_p = old_by_idx.get(int(fp["part_index"]))
+                            if (
+                                old_p
+                                and old_p.get("status") == "complete"
+                                and old_p.get("output_json")
+                                and Path(str(old_p["output_json"])).is_file()
+                            ):
+                                fp["status"] = "complete"
+                                fp["output_json"] = old_p["output_json"]
+                                fp["pages_present"] = old_p.get("pages_present")
+                                if old_p.get("sha256"):
+                                    fp["sha256"] = old_p["sha256"]
+                                if Path(fp["path"]).resolve() != work_source.resolve():
+                                    Path(fp["path"]).unlink(missing_ok=True)
+                            else:
+                                fp["status"] = "pending"
+                                fp["output_json"] = None
+                            merged_parts.append(fp)
+                        entry["parts"] = merged_parts
                 except Exception as exc:
                     entry["status"] = "failed"
                     entry["error"] = f"prepare/split failed: {exc}"[:300]
-                    _cleanup_book_temps(state_root, chosen_key)
+                    _cleanup_failed_book_binaries(state_root, chosen_key)
                     _save_state(state_path, state)
-                    print(json.dumps({"status": "book_failed", "doc_key": chosen_key, "error": entry["error"]}))
+                    _emit_json({"status": "book_failed", "doc_key": chosen_key, "error": entry["error"]}, args.json_out, indent=None)
                     return 0
 
                 entry["status"] = "running"
@@ -878,7 +1117,7 @@ def cmd_next_slice(args: argparse.Namespace) -> int:
                     )
                     _save_state(state_path, state)
                     if not ok_b:
-                        print(json.dumps({"status": "book_failed", "doc_key": chosen_key, "error": err_b}))
+                        _emit_json({"status": "book_failed", "doc_key": chosen_key, "error": err_b}, args.json_out, indent=None)
                         return 0
                     continue
 
@@ -901,9 +1140,9 @@ def cmd_next_slice(args: argparse.Namespace) -> int:
                     if not ok_p:
                         entry["status"] = "failed"
                         entry["error"] = err_p
-                        _cleanup_book_temps(state_root, chosen_key)
+                        _cleanup_failed_book_binaries(state_root, chosen_key)
                         _save_state(state_path, state)
-                        print(json.dumps({"status": "book_failed", "doc_key": chosen_key, "error": err_p}))
+                        _emit_json({"status": "book_failed", "doc_key": chosen_key, "error": err_p}, args.json_out, indent=None)
                         return 0
                     if all(p.get("status") == "complete" for p in entry["parts"]):
                         ok_b, _, _, err_b = _finalize_book(
@@ -911,7 +1150,7 @@ def cmd_next_slice(args: argparse.Namespace) -> int:
                         )
                         _save_state(state_path, state)
                         if not ok_b:
-                            print(json.dumps({"status": "book_failed", "doc_key": chosen_key, "error": err_b}))
+                            _emit_json({"status": "book_failed", "doc_key": chosen_key, "error": err_b}, args.json_out, indent=None)
                             return 0
                     else:
                         _save_state(state_path, state)
@@ -984,7 +1223,13 @@ def cmd_next_slice(args: argparse.Namespace) -> int:
                 "recommended_dpi": chosen_slice["recommended_dpi"],
             })
 
-            part_sha = sha256_file(part_pdf)
+            if len(entry["parts"]) == 1:
+                part_sha = str(entry["source_sha256"])
+            else:
+                part_sha = str(active_part.get("sha256") or "")
+                if not part_sha:
+                    part_sha = sha256_file(part_pdf)
+                    active_part["sha256"] = part_sha
             native_manifest_path = active_slice / "native_manifest.json"
             write_json_atomic(native_manifest_path, {
                 "version": 1,
@@ -1034,7 +1279,7 @@ def cmd_next_slice(args: argparse.Namespace) -> int:
             }
             write_json_atomic(active_slice / "slice_job.json", job_desc)
             _save_state(state_path, state)
-            print(json.dumps(job_desc, ensure_ascii=False, indent=2))
+            _emit_json(job_desc, args.json_out)
             return 0
         finally:
             fcntl.flock(lk.fileno(), fcntl.LOCK_UN)
@@ -1052,7 +1297,7 @@ def cmd_commit_slice(args: argparse.Namespace) -> int:
             slice_dir = Path(args.slice_dir).expanduser().resolve() if args.slice_dir else (state_root / "active-slice")
             job_path = slice_dir / "slice_job.json"
             if not job_path.is_file():
-                print(json.dumps({"error": f"missing slice_job.json under {slice_dir}"}))
+                _emit_json({"error": f"missing slice_job.json under {slice_dir}"}, args.json_out, indent=None)
                 return 1
             job = json.loads(job_path.read_text(encoding="utf-8"))
             doc_key = job["doc_key"]
@@ -1143,16 +1388,16 @@ def cmd_commit_slice(args: argparse.Namespace) -> int:
             if any(int(page_attempts.get(str(pid), 0)) >= MAX_HEAVY_PAGE_RETRIES for pid in failed_heavy):
                 entry["status"] = "failed"
                 entry["error"] = f"part {p_idx} page(s) {failed_heavy} failed QA {MAX_HEAVY_PAGE_RETRIES} times on heavy_vision"
-                _cleanup_book_temps(state_root, doc_key)
+                _cleanup_failed_book_binaries(state_root, doc_key)
                 _save_state(state_path, state)
-                print(json.dumps({
+                _emit_json({
                     "status": "book_failed",
                     "doc_key": doc_key,
                     "promoted_pages": promoted,
                     "failed_heavy": failed_heavy,
                     "error": entry["error"],
                     "temp_bytes": _temp_bytes(state_root),
-                }, ensure_ascii=False, indent=2))
+                }, args.json_out)
                 return 0
 
             part_complete = False
@@ -1168,9 +1413,9 @@ def cmd_commit_slice(args: argparse.Namespace) -> int:
                 if not ok_p:
                     entry["status"] = "failed"
                     entry["error"] = err_p
-                    _cleanup_book_temps(state_root, doc_key)
+                    _cleanup_failed_book_binaries(state_root, doc_key)
                     _save_state(state_path, state)
-                    print(json.dumps({"status": "book_failed", "doc_key": doc_key, "error": err_p, "temp_bytes": _temp_bytes(state_root)}))
+                    _emit_json({"status": "book_failed", "doc_key": doc_key, "error": err_p, "temp_bytes": _temp_bytes(state_root)}, args.json_out, indent=None)
                     return 0
                 part_complete = True
 
@@ -1183,7 +1428,7 @@ def cmd_commit_slice(args: argparse.Namespace) -> int:
                 book_failed = not ok_b
 
             _save_state(state_path, state)
-            print(json.dumps({
+            _emit_json({
                 "status": "book_failed" if book_failed else "committed",
                 "doc_key": doc_key,
                 "promoted_pages": promoted,
@@ -1192,10 +1437,11 @@ def cmd_commit_slice(args: argparse.Namespace) -> int:
                 "part_complete": part_complete,
                 "book_complete": book_complete,
                 "final_output": final_output,
+                "final_md": entry.get("final_md") if book_complete else None,
                 "final_v1": final_v1,
                 "schema_version": "ade_landing_ai_v2_structure" if book_complete else None,
                 "temp_bytes": _temp_bytes(state_root),
-            }, ensure_ascii=False, indent=2))
+            }, args.json_out)
             return 0
         finally:
             fcntl.flock(lk.fileno(), fcntl.LOCK_UN)
@@ -1217,7 +1463,7 @@ def cmd_pause_quota(args: argparse.Namespace) -> int:
             if args.reason:
                 state["pause_reason"] = str(args.reason)[:400]
             _save_state(state_path, state)
-            print(json.dumps({"status": "paused_quota", "temp_bytes": _temp_bytes(state_root)}))
+            _emit_json({"status": "paused_quota", "temp_bytes": _temp_bytes(state_root)}, args.json_out, indent=None)
             return 0
         finally:
             fcntl.flock(lk.fileno(), fcntl.LOCK_UN)
@@ -1233,7 +1479,7 @@ def cmd_mark_failed(args: argparse.Namespace) -> int:
             state = _load_state(state_path)
             entry = state["documents"].get(args.doc_key)
             if not entry:
-                print(json.dumps({"error": f"unknown doc_key: {args.doc_key}"}))
+                _emit_json({"error": f"unknown doc_key: {args.doc_key}"}, args.json_out, indent=None)
                 return 1
             entry["status"] = "failed"
             entry["error"] = str(args.reason)[:400]
@@ -1241,9 +1487,12 @@ def cmd_mark_failed(args: argparse.Namespace) -> int:
             active_slice = state_root / "active-slice"
             if active_slice.exists() and not active_slice.is_symlink():
                 shutil.rmtree(active_slice, ignore_errors=True)
-            _cleanup_book_temps(state_root, args.doc_key)
+            if getattr(args, "purge", False):
+                _cleanup_book_temps(state_root, args.doc_key)
+            else:
+                _cleanup_failed_book_binaries(state_root, args.doc_key)
             _save_state(state_path, state)
-            print(json.dumps({"status": "marked_failed", "doc_key": args.doc_key, "temp_bytes": _temp_bytes(state_root)}))
+            _emit_json({"status": "marked_failed", "doc_key": args.doc_key, "temp_bytes": _temp_bytes(state_root)}, args.json_out, indent=None)
             return 0
         finally:
             fcntl.flock(lk.fileno(), fcntl.LOCK_UN)
@@ -1293,8 +1542,10 @@ def cmd_status(args: argparse.Namespace) -> int:
         "health": health,
     }
     if args.json:
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        _emit_json(payload, args.json_out)
     else:
+        if args.json_out is not None:
+            _emit_json(payload, args.json_out, print_stdout=False)
         print(f"=== PDF-CONVERT AGY-NATIVE STATUS ({payload['time_vn']}) ===")
         print(f"state_root: {state_root}")
         print(f"books:      {done} done | {running} active | {pending} pending | {failed} failed (total {total})")
@@ -1326,6 +1577,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_plan.add_argument("--retry-failed", action="store_true")
     p_plan.add_argument("--stage-local", action="store_true")
     p_plan.add_argument("--dry-run", action="store_true")
+    p_plan.add_argument("--json-out", type=Path, default=None)
 
     p_next = sub.add_parser("next-slice", help="Render & CV-route the next single homogeneous slice (1-4 pages)")
     p_next.add_argument("--state-root", default=DEFAULT_STATE_ROOT)
@@ -1336,24 +1588,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_next.add_argument("--books-done-this-run", type=int, default=0)
     p_next.add_argument("--fast-slice-size", type=int, default=DEFAULT_FAST_SLICE_SIZE)
     p_next.add_argument("--heavy-slice-size", type=int, default=DEFAULT_HEAVY_SLICE_SIZE)
+    p_next.add_argument("--json-out", type=Path, default=None)
 
     p_commit = sub.add_parser("commit-slice", help="QA-check, promote valid pages, escalate failures, delete PNGs, and stitch completed books")
     p_commit.add_argument("--state-root", default=DEFAULT_STATE_ROOT)
     p_commit.add_argument("--slice-dir", default=None)
     p_commit.add_argument("--model-used", default=None)
+    p_commit.add_argument("--json-out", type=Path, default=None)
 
     p_pause = sub.add_parser("pause-quota", help="Cleanly pause batch on quota exhaustion and wipe active-slice PNGs")
     p_pause.add_argument("--state-root", default=DEFAULT_STATE_ROOT)
     p_pause.add_argument("--reason", default=None)
+    p_pause.add_argument("--json-out", type=Path, default=None)
 
-    p_fail = sub.add_parser("mark-failed", help="Isolate an unrecoverable book failure and wipe its temp artifacts")
+    p_fail = sub.add_parser("mark-failed", help="Isolate an unrecoverable book failure and wipe binary temps (preserves part-work unless --purge)")
     p_fail.add_argument("--state-root", default=DEFAULT_STATE_ROOT)
     p_fail.add_argument("--doc-key", required=True)
     p_fail.add_argument("--reason", required=True)
+    p_fail.add_argument("--purge", action="store_true", help="Also delete preserved part-work progress for this book")
+    p_fail.add_argument("--json-out", type=Path, default=None)
 
     p_st = sub.add_parser("status", help="Show batch progress, fast/heavy routing counts, temp disk usage, and HEALTH verdict")
     p_st.add_argument("--state-root", default=DEFAULT_STATE_ROOT)
     p_st.add_argument("--json", action="store_true")
+    p_st.add_argument("--json-out", type=Path, default=None)
     return parser
 
 

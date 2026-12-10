@@ -111,7 +111,11 @@ def _extract_native_pdf_lines(
         return [], []
 
     # C6 hybrid PDF check: find large embedded images (>= 15% page area) lacking native text.
+    # For full-page/dominant scans overlaid with a tiny native watermark (e.g. 1 URL line),
+    # require proportional native text coverage so RapidOCR is never bypassed.
     untexted_images: list[list[float]] = []
+    large_untexted_boxes: list[list[float]] = []
+    max_untexted_area = 0.0
     for info in image_infos:
         bb = info.get("bbox")
         if not bb or len(bb) != 4:
@@ -121,13 +125,35 @@ def _extract_native_pdf_lines(
         if area < 0.15:
             continue
         chars_inside = 0
+        lines_inside = 0
         for ln in lines:
             lb = ln["box"]
             cx, cy = (lb[0] + lb[2]) / 2.0, (lb[1] + lb[3]) / 2.0
             if ibox[0] <= cx <= ibox[2] and ibox[1] <= cy <= ibox[3]:
                 chars_inside += len(ln["text"])
-        if chars_inside < 30:
+                lines_inside += 1
+        is_untexted = chars_inside < 30 or (
+            area >= 0.50 and (lines_inside <= 3 or chars_inside < int(area * 200))
+        )
+        if is_untexted:
             untexted_images.append(ibox)
+            if area > max_untexted_area:
+                max_untexted_area = area
+            if area >= 0.65:
+                large_untexted_boxes.append(ibox)
+
+    if max_untexted_area >= 0.65 and (len(lines) <= 3 or total_chars < 200):
+        chars_outside_large_untexted = 0
+        for ln in lines:
+            lb = ln["box"]
+            cx, cy = (lb[0] + lb[2]) / 2.0, (lb[1] + lb[3]) / 2.0
+            if not any(
+                ibox[0] <= cx <= ibox[2] and ibox[1] <= cy <= ibox[3]
+                for ibox in large_untexted_boxes
+            ):
+                chars_outside_large_untexted += len(ln["text"])
+        if chars_outside_large_untexted < 30:
+            return [], []
 
     return lines, untexted_images
 

@@ -155,8 +155,10 @@ def test_agy_batch_cli_multibook_split_stitch_escalation_resume_and_zero_temp(tm
     assert ("01_small.pdf", "fast_vision", [0, 1], 150) in seen_roles
     assert ("01_small.pdf", "heavy_vision", [1], 250) in seen_roles
     assert (out_dir / "01-small.json").is_file()
+    assert (out_dir / "01-small.md").is_file()
     assert (out_dir / "01-small.ade_v1.json").is_file()
     small = json.loads((out_dir / "01-small.json").read_text(encoding="utf-8"))
+    assert (out_dir / "01-small.md").read_text(encoding="utf-8") == small["markdown"]
     assert small["metadata"]["schema_version"] == "ade_landing_ai_v2_structure"
     assert small["structure"]["type"] == "document" and len(small["structure"]["children"]) == 2
 
@@ -185,12 +187,14 @@ def test_agy_batch_cli_multibook_split_stitch_escalation_resume_and_zero_temp(tm
     # Verify 02_large.pdf page 2 (part 2, local page_id 0) routed to heavy_vision because of the ruled table!
     assert any(bn == "02_large.pdf" and r == "heavy_vision" and pids == [0] for bn, r, pids, _ in seen_roles)
 
-    # Verify stitched unified LandingAI Gen2 JSON + legacy .ade_v1.json + .provenance.json
+    # Verify stitched unified LandingAI Gen2 JSON + standalone .md + legacy .ade_v1.json + .provenance.json
     large_json = out_dir / "02-large.json"
     assert large_json.is_file()
+    assert (out_dir / "02-large.md").is_file()
     assert (out_dir / "02-large.ade_v1.json").is_file()
     assert (out_dir / "02-large.provenance.json").is_file()
     stitched = json.loads(large_json.read_text(encoding="utf-8"))
+    assert (out_dir / "02-large.md").read_text(encoding="utf-8") == stitched["markdown"]
     assert stitched["metadata"]["schema_version"] == "ade_landing_ai_v2_structure"
     assert stitched["metadata"]["page_count"] == 5
     assert [pg["grounding"]["page"] for pg in stitched["structure"]["children"]] == [1, 2, 3, 4, 5]
@@ -288,3 +292,130 @@ def test_agy_batch_cli_regression_no_deadlock_staged_name_scoped_status_and_paus
     rc, rec = _run_json(["next-slice", "--state-root", str(state_root)], capsys)
     assert rc == 0 and rec["status"] == "done" and rec["temp_bytes"] == 0
     assert (out_dir / "second-book.json").is_file()
+    assert (out_dir / "second-book.md").is_file()
+
+
+def test_agy_batch_cli_retry_failed_preserves_completed_parts_and_pages(tmp_path: Path, capsys):
+    """Failing 1 page 3x on heavy_vision wipes split/stage binaries ONLY and preserves completed parts for --retry-failed."""
+    book = _make_text_pdf(tmp_path / "book.pdf", 3)
+    out_dir = tmp_path / "out"
+    state_root = tmp_path / "state"
+
+    rc, _ = _run_json([
+        "plan", "--file", str(book), "--output-dir", str(out_dir),
+        "--state-root", str(state_root), "--max-pages-per-part", "2", "--all-neon",
+    ], capsys)
+    assert rc == 0
+
+    # Complete Part 1 (pages 0, 1)
+    rc, job1 = _run_json(["next-slice", "--state-root", str(state_root)], capsys)
+    assert rc == 0 and job1["part_index"] == 1 and job1["page_ids"] == [0, 1]
+    doc_key = job1["doc_key"]
+    _write_valid_slice_md(job1)
+    rc, c1 = _run_json(["commit-slice", "--state-root", str(state_root), "--slice-dir", job1["slice_dir"]], capsys)
+    assert rc == 0 and c1["part_complete"] is True and c1["book_complete"] is False
+
+    # Fail Part 2 page 0 three times on heavy_vision -> triggers book_failed
+    for attempt in range(3):
+        rc, job2 = _run_json(["next-slice", "--state-root", str(state_root)], capsys)
+        assert rc == 0 and job2["part_index"] == 2 and job2["page_ids"] == [0]
+        _write_valid_slice_md(job2, fail_pid=0)
+        rc, c2 = _run_json(["commit-slice", "--state-root", str(state_root), "--slice-dir", job2["slice_dir"]], capsys)
+        assert rc == 0
+        if attempt < 2:
+            assert c2["status"] == "committed" and c2["failed_heavy"] == [0]
+        else:
+            assert c2["status"] == "book_failed"
+
+    # Heavy binaries wiped, while Part 1 merged JSON is PRESERVED!
+    assert not (state_root / "split-work" / doc_key).exists()
+    assert not (state_root / "stage" / f"{doc_key}.pdf").exists()
+    part1_json = state_root / "part-work" / doc_key / "part-0001" / "merged" / "part-0001.json"
+    assert part1_json.is_file()
+
+    # Re-plan with --retry-failed -> MUST resume directly at Part 2 page 0 (NOT re-OCR Part 1!)
+    rc, replan = _run_json([
+        "plan", "--file", str(book), "--output-dir", str(out_dir),
+        "--state-root", str(state_root), "--max-pages-per-part", "2", "--all-neon", "--retry-failed",
+    ], capsys)
+    assert rc == 0 and replan["pending_books"] == 1
+
+    rc, job_retry = _run_json(["next-slice", "--state-root", str(state_root)], capsys)
+    assert rc == 0 and job_retry["status"] == "slice"
+    assert job_retry["part_index"] == 2 and job_retry["page_ids"] == [0]
+    _write_valid_slice_md(job_retry)
+    rc, c_done = _run_json(["commit-slice", "--state-root", str(state_root), "--slice-dir", job_retry["slice_dir"]], capsys)
+    assert rc == 0 and c_done["book_complete"] is True and c_done["temp_bytes"] == 0
+
+    final_json = out_dir / "book.json"
+    final_md = out_dir / "book.md"
+    assert final_json.is_file() and final_md.is_file()
+    data = json.loads(final_json.read_text(encoding="utf-8"))
+    assert data["metadata"]["page_count"] == 3
+    assert final_md.read_text(encoding="utf-8") == data["markdown"]
+
+
+def test_agy_batch_cli_long_vietnamese_series_cjk_stems_scoped_output_dir_and_json_out(
+    tmp_path: Path, capsys, monkeypatch
+):
+    """Long Vietnamese volume titles keep tap-1/tap-2, CJK keeps readable stems, stat cache avoids re-hashing, and output_dir is scoped."""
+    folder = tmp_path / "library"
+    folder.mkdir()
+    tap1 = _make_text_pdf(folder / "Trung Châu Tử Vi Đẩu Số Tam Hợp Phái Nghiên Cứu - Tập 1.pdf", 1)
+    tap2 = _make_text_pdf(folder / "Trung Châu Tử Vi Đẩu Số Tam Hợp Phái Nghiên Cứu - Tập 2.pdf", 1)
+    cjk1 = _make_text_pdf(folder / "紫微斗數全書.pdf", 1)
+    cjk2 = _make_text_pdf(folder / "滴天髓闡微.pdf", 1)
+
+    out1 = tmp_path / "out1"
+    out2 = tmp_path / "out2"
+    state_root = tmp_path / "state"
+    plan_out = tmp_path / "plan-result.json"
+
+    rc, planned = _run_json([
+        "plan", "--folder", str(folder), "--output-dir", str(out1),
+        "--state-root", str(state_root), "--order", "name", "--json-out", str(plan_out),
+    ], capsys)
+    assert rc == 0 and planned["pending_books"] == 4
+    assert plan_out.is_file() and json.loads(plan_out.read_text(encoding="utf-8")) == planned
+
+    st = json.loads((state_root / "batch-state.json").read_text(encoding="utf-8"))
+    stems_by_name = {d["source_basename"]: d["output_stem"] for d in st["documents"].values()}
+    assert stems_by_name[tap1.name].endswith("tap-1")
+    assert stems_by_name[tap2.name].endswith("tap-2")
+    assert stems_by_name[tap1.name] != stems_by_name[tap2.name]
+    assert stems_by_name[cjk1.name] == "紫微斗數全書"
+    assert stems_by_name[cjk2.name] == "滴天髓闡微"
+
+    # Second plan on unchanged folder MUST hit (source, size, mtime_ns) stat cache without re-hashing!
+    with monkeypatch.context() as mp:
+        mp.setattr(cli, "sha256_file", lambda _p: (_ for _ in ()).throw(AssertionError("unexpected re-hash")))
+        rc, replan_cached = _run_json([
+            "plan", "--folder", str(folder), "--output-dir", str(out1),
+            "--state-root", str(state_root), "--order", "name",
+        ], capsys)
+        assert rc == 0 and replan_cached["total_books"] == 4
+
+    # Complete cjk1 into out1 (single-file plan), then re-plan cjk1 into out2 -> must be pending for out2!
+    rc, _ = _run_json([
+        "plan", "--file", str(cjk1), "--output-dir", str(out1), "--state-root", str(state_root),
+    ], capsys)
+    assert rc == 0
+    rc, job = _run_json(["next-slice", "--state-root", str(state_root)], capsys)
+    assert rc == 0 and job["status"] == "slice"
+    _write_valid_slice_md(job)
+    rc, comm = _run_json(["commit-slice", "--state-root", str(state_root), "--slice-dir", job["slice_dir"]], capsys)
+    assert rc == 0 and comm["book_complete"] is True
+    assert (out1 / "紫微斗數全書.json").is_file() and (out1 / "紫微斗數全書.md").is_file()
+
+    rc, plan_out2 = _run_json([
+        "plan", "--file", str(cjk1), "--output-dir", str(out2), "--state-root", str(state_root),
+    ], capsys)
+    assert rc == 0 and plan_out2["already_complete"] == 0 and plan_out2["pending_books"] == 1
+
+    # Non-contiguous escalated slice prompt lists exact pages instead of misleading min..max range
+    prompt_txt = cli._build_slice_prompt(
+        "slice-00002-00004", [2, 4], tmp_path / "png", tmp_path / "md", tmp_path / "m.json", []
+    )
+    assert "source pages (1-based, exact list): 2, 4" in prompt_txt
+    assert "2..4" not in prompt_txt
+

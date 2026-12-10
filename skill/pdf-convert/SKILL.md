@@ -24,10 +24,11 @@ metadata:
 # PDF Convert v4.1 — Agy-Native Dynamic Routing & LandingAI Gen2 ADE Pipeline
 
 Convert single PDFs, massive 800+ page books, or entire folders of 50–100 PDFs into verbatim,
-visually grounded Markdown and **LandingAI's latest Gen2 (`dpt-3` / OpenAPI v1.1.0) hierarchical
-ADE JSON** as the default `<book>.json` (with optional `--export-v1` legacy flat sidecar). Runs
-**100% inside interactive `agy` on your Google AI Pro / AI Ultra quota pool** — zero external
-APIs, zero Vertex AI, zero hardcoded model IDs, and `O(1)` temporary RAM/disk hygiene.
+visually grounded Markdown (`<book>.md`) and **LandingAI's latest Gen2 (`dpt-3` / OpenAPI v1.1.0)
+hierarchical ADE JSON** (`<book>.json`, plus `<book>.provenance.json` and optional `--export-v1`
+legacy flat sidecar). Runs **100% inside interactive `agy` on your Google AI Pro / AI Ultra quota
+pool** — zero external APIs, zero Vertex AI, zero hardcoded model IDs, and `O(1)` temporary
+RAM/disk hygiene.
 
 ## Activation boundary
 
@@ -49,7 +50,7 @@ Accept all requests under one `/pdf-convert` surface:
 |---|---|---|
 | `--file <pdf>` (or positional path) | — | Convert one PDF (auto-splits & stitches if `> --max-pages-per-part`) |
 | `--folder <dir>` | — | Convert every PDF in a folder sequentially (isolates corrupt PDFs) |
-| `--output <dir>` | `<target>/pdf-convert-output` | Destination directory for unified `<book>.json` (+ sidecars) |
+| `--output <dir>` | `<target>/pdf-convert-output` | Destination directory for unified `<book>.json`, `<book>.md` & `.provenance.json` |
 | `--state-root <dir>` | `~/.local/state/pdf-convert-agy` | Private durable checkpoint dir (must NOT overlap `--output` or `brain/`) |
 | `--recursive` / `--order size-asc\|name` | `false` / `size-asc` | Recurse subfolders; smallest-first finishes quick books early |
 | `--max-pages-per-part N` | `200` | Lossless split threshold for huge books (stitched back into 1 JSON) |
@@ -120,13 +121,21 @@ skill directory.
         It runs `step2.75_qa_sweep.py`, salvages valid pages, escalates any QA-failed `fast_vision`
         page to `heavy_vision`, **deletes `active-slice/` PNGs immediately**, merges completed
         parts (`step3_merge.py`), stream-stitches completed multi-part books (`part_stitcher.py`),
-        and **deletes split/part/stage temps immediately (`temp_bytes == 0`)**.
-     d. When the batch ends or pauses on quota/limit, `kill` any active OCR workers and run
+        emits `<book>.json` + `<book>.md` + `<book>.provenance.json`, and **deletes split/part/stage
+        temps immediately (`temp_bytes == 0`)**. On recoverable page failure (`book_failed`), it wipes
+        heavy binary temps (`active-slice/`, `stage/`, `split-work/`) while preserving completed parts
+        & promoted pages in `part-work/` so `--retry-failed` only re-OCRs failed pages.
+     d. **Multi-book scaling (`> 5` books):** To keep Coordinator conversation context compact across
+        large folders, either prefer `--no-swarm` (`agy_pdf_workflow.py` runs the loop in Python with
+        `0` coordinator tokens per slice and direct subprocess CLI calls with no 10-second timeout) OR
+        cap each Swarm turn via `--max-books 1` / `--max-pages` / per-book subagent delegation.
+     e. When the batch ends or pauses on quota/limit, `kill` any active OCR workers and run
         `agy_batch_cli.py status --state-root "<state-root>"`.
-   - **Lightweight `--no-swarm` Engine (`run_workflow`):**
+   - **Lightweight & Large-Folder `--no-swarm` Engine (`run_workflow`):**
      Remind the user to set `/effort medium` if currently on `XHigh`, then invoke
      `run_workflow(ScriptPath="<skill-dir>/scripts/agy_pdf_workflow.py", Args={"state_root": ..., "max_pages": ..., "max_books": ..., "all_neon": ...})`.
-     Every slice runs in a single-use disposable `await agent(...)`.
+     Every slice runs in a single-use disposable `await agent(...)` with `0` coordinator tokens per
+     slice and direct subprocess CLI execution (no 10s `run_command` backgrounding timeout).
    - **Standalone / Gemini Web Task Fallback (when `swarm` and `run_workflow` are unavailable):**
      Skip step 3 and process slices directly with your active vision model in the same loop:
      call `agy_batch_cli.py next-slice` (using `python3`), inspect the 1–4 rendered PNGs and
@@ -144,7 +153,7 @@ skill directory.
 
 1. Every readable target book covers `>= 95%` of source pages with `VISION_SOURCE`-checked pages
    passing `step2.75_qa_sweep.py` and zero `VISION_SOURCE` leakage in `<book>.json`.
-2. Final `<book>.json` (LandingAI Gen2 `structure`) + `<book>.provenance.json` (+ `<book>.ade_v1.json` when `--export-v1`)
-   pass syntax & cell-bbox validation.
+2. Final `<book>.json` (LandingAI Gen2 `structure`) + `<book>.md` (byte-identical to `json["markdown"]`)
+   + `<book>.provenance.json` (+ `<book>.ade_v1.json` when `--export-v1`) pass syntax & cell-bbox validation.
 3. `agy_batch_cli.py status` reports `temp_bytes == 0` (`0.00 MB` leftover temp files) and
    `HEALTH: DONE` (or explicitly lists isolated corrupt PDFs / `PAUSED_LIMIT` resume command).

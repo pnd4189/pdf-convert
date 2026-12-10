@@ -231,6 +231,20 @@ def _stage_json_temp(directory: Path, prefix: str, payload: dict[str, Any]) -> P
         raise
 
 
+def _stage_text_temp(directory: Path, prefix: str, text: str) -> Path:
+    fd, tmp_name = tempfile.mkstemp(prefix=prefix, suffix=".part", dir=directory)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        return Path(tmp_name)
+    except Exception:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
+
+
 def stitch_part_artifacts(
     part_entries: list[dict[str, Any]],
     output_json: Path,
@@ -264,6 +278,7 @@ def stitch_part_artifacts(
     output_dir.mkdir(parents=True, exist_ok=True)
     stem = output_json.stem
     provenance_path = output_dir / f"{stem}.provenance.json"
+    md_path = output_dir / f"{stem}.md"
     v2_path = output_dir / f"{stem}.ade_v2.json"
     v1_path = output_dir / f"{stem}.ade_v1.json"
 
@@ -279,9 +294,16 @@ def stitch_part_artifacts(
     os.close(tmp_fd)
     temporary_path = Path(tmp_name)
     v2_temp: Path | None = None
+    md_temp: Path | None = None
     prov_temp: Path | None = None
 
     try:
+        if primary_format != "v2":
+            md_fd, md_tmp_name = tempfile.mkstemp(prefix=f".{stem}.md.", suffix=".part", dir=output_dir)
+            os.fchmod(md_fd, 0o600)
+            os.close(md_fd)
+            md_temp = Path(md_tmp_name)
+
         with tempfile.TemporaryDirectory(prefix=".ade-stitch-", dir=output_dir) as frag_dir_str:
             frag_dir = Path(frag_dir_str)
             os.chmod(frag_dir, 0o700)
@@ -290,92 +312,103 @@ def stitch_part_artifacts(
             chunks_frag = frag_dir / "chunks.frag"
             ground_frag = frag_dir / "grounding.frag"
 
-            with (
-                full_frag.open("w", encoding="utf-8") as f_full,
-                split_frag.open("w", encoding="utf-8") as f_split,
-                chunks_frag.open("w", encoding="utf-8") as f_chunks,
-                ground_frag.open("w", encoding="utf-8") as f_ground,
-            ):
-                first_page = True
-                first_chunk = True
-                first_ground = True
+            raw_md_handle = md_temp.open("w", encoding="utf-8") if md_temp is not None else None
+            try:
+                with (
+                    full_frag.open("w", encoding="utf-8") as f_full,
+                    split_frag.open("w", encoding="utf-8") as f_split,
+                    chunks_frag.open("w", encoding="utf-8") as f_chunks,
+                    ground_frag.open("w", encoding="utf-8") as f_ground,
+                ):
+                    first_page = True
+                    first_chunk = True
+                    first_ground = True
 
-                for part in part_entries:
-                    part_path = Path(part["output_json"])
-                    page_offset = int(part.get("page_offset", total_pages))
-                    if not part_path.is_file() or part_path.is_symlink():
-                        raise StitchError(f"missing or unsafe part artifact: {part_path}")
-                    payload = json.loads(part_path.read_text(encoding="utf-8"))
-                    if not isinstance(payload, dict):
-                        raise StitchError(f"part artifact is not a JSON object: {part_path}")
-                    meta = payload.get("metadata") or {}
-                    if meta.get("schema_version") == "ade_landing_ai_v2":
-                        schema_version = "ade_landing_ai_v2"
+                    for part in part_entries:
+                        part_path = Path(part["output_json"])
+                        page_offset = int(part.get("page_offset", total_pages))
+                        if not part_path.is_file() or part_path.is_symlink():
+                            raise StitchError(f"missing or unsafe part artifact: {part_path}")
+                        payload = json.loads(part_path.read_text(encoding="utf-8"))
+                        if not isinstance(payload, dict):
+                            raise StitchError(f"part artifact is not a JSON object: {part_path}")
+                        meta = payload.get("metadata") or {}
+                        if meta.get("schema_version") == "ade_landing_ai_v2":
+                            schema_version = "ade_landing_ai_v2"
 
-                    # 1. Split level & full_markdown (rebuilt directly from rewritten pages)
-                    splits = payload.get("split_level") or []
-                    for sp in splits:
-                        new_p = int(sp["page_number"]) + page_offset
-                        rewritten_md = _rewrite_markdown_ids(str(sp.get("markdown", "")), page_offset)
-                        if "VISION_SOURCE" in rewritten_md:
-                            raise StitchError(f"part artifact leaked VISION_SOURCE: {part_path}")
-                        if not first_page:
-                            f_full.write(encoder.encode("\n\n")[1:-1])
-                            f_split.write(",")
-                        if rewritten_md:
-                            f_full.write(encoder.encode(rewritten_md)[1:-1])
-                        json.dump(
-                            {"page_number": new_p, "markdown": rewritten_md},
-                            f_split,
-                            ensure_ascii=False,
-                            separators=(",", ":"),
-                        )
-                        first_page = False
-                        total_pages += 1
+                        # 1. Split level & full_markdown (rebuilt directly from rewritten pages)
+                        splits = payload.get("split_level") or []
+                        for sp in splits:
+                            new_p = int(sp["page_number"]) + page_offset
+                            rewritten_md = _rewrite_markdown_ids(str(sp.get("markdown", "")), page_offset)
+                            if "VISION_SOURCE" in rewritten_md:
+                                raise StitchError(f"part artifact leaked VISION_SOURCE: {part_path}")
+                            if not first_page:
+                                f_full.write(encoder.encode("\n\n")[1:-1])
+                                if raw_md_handle is not None:
+                                    raw_md_handle.write("\n\n")
+                                f_split.write(",")
+                            if rewritten_md:
+                                f_full.write(encoder.encode(rewritten_md)[1:-1])
+                                if raw_md_handle is not None:
+                                    raw_md_handle.write(rewritten_md)
+                            json.dump(
+                                {"page_number": new_p, "markdown": rewritten_md},
+                                f_split,
+                                ensure_ascii=False,
+                                separators=(",", ":"),
+                            )
+                            first_page = False
+                            total_pages += 1
 
-                    # 2. Chunk level
-                    for ch in payload.get("chunk_level") or []:
-                        new_cid = _rewrite_id(str(ch["chunk_id"]), page_offset)
-                        new_p = int(ch["page_number"]) + page_offset
-                        rewritten_content = _rewrite_markdown_ids(str(ch.get("content", "")), page_offset)
-                        if not first_chunk:
-                            f_chunks.write(",")
-                        json.dump(
-                            {
-                                "chunk_id": new_cid,
-                                "page_number": new_p,
-                                "type": ch.get("type", "chunkText"),
-                                "content": rewritten_content,
-                            },
-                            f_chunks,
-                            ensure_ascii=False,
-                            separators=(",", ":"),
-                        )
-                        first_chunk = False
-                        total_chunks += 1
+                        # 2. Chunk level
+                        for ch in payload.get("chunk_level") or []:
+                            new_cid = _rewrite_id(str(ch["chunk_id"]), page_offset)
+                            new_p = int(ch["page_number"]) + page_offset
+                            rewritten_content = _rewrite_markdown_ids(str(ch.get("content", "")), page_offset)
+                            if not first_chunk:
+                                f_chunks.write(",")
+                            json.dump(
+                                {
+                                    "chunk_id": new_cid,
+                                    "page_number": new_p,
+                                    "type": ch.get("type", "chunkText"),
+                                    "content": rewritten_content,
+                                },
+                                f_chunks,
+                                ensure_ascii=False,
+                                separators=(",", ":"),
+                            )
+                            first_chunk = False
+                            total_chunks += 1
 
-                    # 3. Grounding / grounding_map
-                    g_source = payload.get("grounding") or payload.get("grounding_map") or {}
-                    for raw_gid, entry in g_source.items():
-                        new_gid = _rewrite_id(str(raw_gid), page_offset)
-                        if new_gid in seen_ids:
-                            raise StitchError(f"duplicate stitched grounding ID: {new_gid}")
-                        seen_ids.add(new_gid)
-                        new_entry = dict(entry)
-                        if isinstance(new_entry.get("page"), int):
-                            new_entry["page"] = int(new_entry["page"]) + page_offset
-                        if isinstance(new_entry.get("position"), dict):
-                            pos = dict(new_entry["position"])
-                            if pos.get("chunk_id"):
-                                pos["chunk_id"] = _rewrite_id(str(pos["chunk_id"]), page_offset)
-                            new_entry["position"] = pos
-                        if not first_ground:
-                            f_ground.write(",")
-                        json.dump(new_gid, f_ground, ensure_ascii=False)
-                        f_ground.write(":")
-                        json.dump(new_entry, f_ground, ensure_ascii=False, separators=(",", ":"))
-                        first_ground = False
-                        total_grounding += 1
+                        # 3. Grounding / grounding_map
+                        g_source = payload.get("grounding") or payload.get("grounding_map") or {}
+                        for raw_gid, entry in g_source.items():
+                            new_gid = _rewrite_id(str(raw_gid), page_offset)
+                            if new_gid in seen_ids:
+                                raise StitchError(f"duplicate stitched grounding ID: {new_gid}")
+                            seen_ids.add(new_gid)
+                            new_entry = dict(entry)
+                            if isinstance(new_entry.get("page"), int):
+                                new_entry["page"] = int(new_entry["page"]) + page_offset
+                            if isinstance(new_entry.get("position"), dict):
+                                pos = dict(new_entry["position"])
+                                if pos.get("chunk_id"):
+                                    pos["chunk_id"] = _rewrite_id(str(pos["chunk_id"]), page_offset)
+                                new_entry["position"] = pos
+                            if not first_ground:
+                                f_ground.write(",")
+                            json.dump(new_gid, f_ground, ensure_ascii=False)
+                            f_ground.write(":")
+                            json.dump(new_entry, f_ground, ensure_ascii=False, separators=(",", ":"))
+                            first_ground = False
+                            total_grounding += 1
+            finally:
+                if raw_md_handle is not None:
+                    raw_md_handle.flush()
+                    os.fsync(raw_md_handle.fileno())
+                    raw_md_handle.close()
 
             min_required = int(total_source_pages * COVERAGE_FLOOR)
             if total_source_pages > 0 and total_pages < min_required:
@@ -432,6 +465,7 @@ def stitch_part_artifacts(
             v2_payload = build_landingai_v2_export(v1_loaded)
             v2_temp = _stage_json_temp(output_dir, f".{stem}.gen2.json.", v2_payload)
             _validate_json_syntax(v2_temp)
+            md_temp = _stage_text_temp(output_dir, f".{stem}.md.", str(v2_payload.get("markdown") or ""))
             final_schema_version = str(v2_payload["metadata"]["schema_version"])
             primary_sha = sha256_file(v2_temp)
             v2_written = str(output_json)
@@ -471,6 +505,9 @@ def stitch_part_artifacts(
                 os.replace(v2_temp, v2_path)
                 v2_temp = None
             os.replace(temporary_path, output_json)
+        if md_temp is not None:
+            os.replace(md_temp, md_path)
+            md_temp = None
         os.replace(prov_temp, provenance_path)
         prov_temp = None
 
@@ -482,6 +519,7 @@ def stitch_part_artifacts(
 
         return {
             "output_json": str(output_json),
+            "output_md": str(md_path),
             "provenance_json": str(provenance_path),
             "ade_v2_json": v2_written,
             "ade_v1_json": v1_written,
@@ -491,6 +529,8 @@ def stitch_part_artifacts(
         temporary_path.unlink(missing_ok=True)
         if v2_temp is not None:
             v2_temp.unlink(missing_ok=True)
+        if md_temp is not None:
+            md_temp.unlink(missing_ok=True)
         if prov_temp is not None:
             prov_temp.unlink(missing_ok=True)
         raise

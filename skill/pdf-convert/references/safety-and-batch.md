@@ -59,10 +59,16 @@ non-overlapping with `--output` and outside `brain/` because cross-conversation 
 - `active-slice/` — at most ONE active slice (`1–4` PNGs); **wiped on every `commit-slice` and swept on every `next-slice`**.
 - `stage/` — at most ONE locally copied FUSE/rclone PDF; **deleted immediately upon book completion or failure**.
 - `split-work/<doc_key>/` — lossless `<= 200`-page split PDFs on durable disk (never `tmpfs`),
-  reused verbatim across restarts for stable checkpoints; **deleted immediately after unified stitch**.
+  reused verbatim across restarts for stable checkpoints; each part PDF is deleted as soon as that
+  part merges, and the directory is wiped on book completion or failure.
 - `part-work/<doc_key>/part-NNNN/` — canonical `pages/` & `scaffolds/` deleted right after each
-  part merges; entire `<doc_key>` directory deleted right after book stitch.
-- Result after completing any book: `temp_bytes == 0` (`0.00 MB` leftover temp data).
+  part merges; entire `<doc_key>` directory deleted right after verified book stitch (`temp_bytes == 0`).
+  On a recoverable `book_failed` (e.g., one page failing QA 3 times on `heavy_vision`), heavy binaries
+  (`active-slice/`, `stage/`, `split-work/`) are deleted immediately while completed part JSONs and
+  promoted page `.md`s in `part-work/<doc_key>/` are preserved so `--retry-failed` only re-runs failed pages.
+- Default outputs per completed book: `<book>.json` (LandingAI Gen2 `dpt-3`), `<book>.md` (standalone
+  verbatim grounded Markdown matching `json["markdown"]`), and `<book>.provenance.json` (plus optional
+  `<book>.ade_v1.json` with `--export-v1`). Result after completing all books: `temp_bytes == 0`.
 
 ## 5. Worker Recycling & Quota-Safe Multi-Day Resuming
 
@@ -71,6 +77,12 @@ non-overlapping with `--output` and outside `brain/` because cross-conversation 
 - **Use `--max-pages` (e.g. `100–200`) on large folders** if you want to keep AI Pro quota headroom
   for coding in the same 5-hour window; when `status` reports `PAUSED_LIMIT` or `PAUSED_QUOTA`,
   re-running the exact same `/pdf-convert` command resumes from the exact next unfinished page.
-- **Fault isolation:** corrupt/unreadable PDFs or pages failing QA 3 times on `heavy_vision` are
-  isolated as `failed`, their temp files are deleted, and remaining books in the folder continue.
-  Pass `--retry-failed` later to retry isolated failures.
+- **Large multi-book folders (`> 5` books):** Prefer `--no-swarm` (`agy_pdf_workflow.py`, which runs
+  the orchestration loop in Python with `0` coordinator tokens/slice and direct subprocess CLI calls
+  immune to the 10-second `run_command` ceiling) OR bound Swarm turns via `--max-books 1` /
+  `--max-pages` / per-book subagent delegation so Coordinator conversation history never bloats.
+- **Fault isolation & non-destructive retry:** corrupt/unreadable PDFs or pages failing QA 3 times
+  on `heavy_vision` are isolated as `failed`, their heavy binary temps (`active-slice/`, `stage/`,
+  `split-work/`) are deleted, and remaining books in the folder continue. Already-completed parts and
+  promoted pages in `part-work/` are preserved so `--retry-failed` resumes directly at the failed
+  page(s) instead of re-OCR-ing the whole book (pass `mark-failed --purge` to wipe `part-work/`).

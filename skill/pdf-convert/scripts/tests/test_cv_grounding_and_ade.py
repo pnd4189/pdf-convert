@@ -528,3 +528,72 @@ def test_pdftoppm_fallback_passes_cropbox(tmp_path: Path, monkeypatch):
     assert 680 <= info["height"] <= 720, f"Expected cropped height ~700, got {info['height']}"
 
 
+def test_watermarked_full_page_scan_triggers_ocr_instead_of_false_pdf_native(tmp_path: Path):
+    """A full-page raster scan overlaid with a single >=30-char watermark URL MUST run RapidOCR."""
+    import fitz
+
+    # Create a clean scanned prose PNG with crisp printed text lines
+    img = np.full((1100, 800, 3), 255, dtype=np.uint8)
+    sample_lines = [
+        "Chapter One: Introduction to Classical Analysis",
+        "This scanned page contains clean printed body text lines",
+        "that must be detected by RapidOCR even when a single URL",
+        "watermark was stamped onto the PDF layer by a sharing site.",
+        "Without masking scanned lines, OpenCV mistakes paragraphs",
+        "for visual blobs and routes every page to heavy vision.",
+        "Proportional native text coverage prevents that bypass.",
+        "Every single prose paragraph now aligns cleanly in order.",
+    ]
+    for idx, line in enumerate(sample_lines):
+        cv2.putText(img, line, (50, 120 + idx * 80), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (20, 20, 20), 2, cv2.LINE_AA)
+    scan_png = tmp_path / "watermarked_scan.png"
+    cv2.imwrite(str(scan_png), img)
+
+    pdf_path = tmp_path / "watermarked_scan.pdf"
+    doc = fitz.open()
+    page = doc.new_page(width=595, height=842)
+    page.insert_image(page.rect, filename=str(scan_png))
+    # Single 39-char native watermark line (exact failure pattern from real scanned Vietnamese books)
+    page.insert_text((90, 40), "https://www.facebook.com/tongkhosachpdf", fontsize=11)
+    doc.save(str(pdf_path))
+    doc.close()
+
+    native_lines, untexted = cv_grounding._extract_native_pdf_lines(pdf_path, 0)
+    assert native_lines == [] and untexted == []
+
+    scaf = cv_grounding.analyze_page_image(scan_png, page_id=0, pdf_path=pdf_path, page_index=0, use_ocr=True)
+    assert scaf["text_source"] == "rapidocr"
+    assert len(scaf["lines"]) >= 6
+    assert scaf["visual_blobs"] == []
+
+
+def test_norm_tokens_normalizes_nfd_vietnamese_for_table_row_alignment():
+    """NFD decomposed Vietnamese PDF lines MUST match NFC HTML table rows in borderless alignment."""
+    import unicodedata
+
+    nfd = unicodedata.normalize("NFD", "Tài liệu Tử Vi Đẩu Số")
+    nfc = unicodedata.normalize("NFC", "Tài liệu Tử Vi Đẩu Số")
+    assert nfd != nfc
+    toks_nfd = ade_grounding._norm_tokens(nfd)
+    toks_nfc = ade_grounding._norm_tokens(nfc)
+    assert toks_nfd == toks_nfc
+    assert "tài" in toks_nfd and "ta" not in toks_nfd
+
+    html_table = (
+        "<table id='0-1'>"
+        "<tr><td id='0-2'>Tài liệu</td><td id='0-3'>Thiên Phủ</td></tr>"
+        "<tr><td id='0-4'>Vũ Khúc</td><td id='0-5'>Hóa Lộc</td></tr>"
+        "</table>"
+    )
+    parser = ade_grounding._TableGridParser()
+    parser.feed(html_table)
+    scaffold_lines = [
+        {"box": [0.10, 0.20, 0.85, 0.24], "text": unicodedata.normalize("NFD", "Tài liệu Thiên Phủ"), "conf": 1.0},
+        {"box": [0.10, 0.30, 0.85, 0.34], "text": unicodedata.normalize("NFD", "Vũ Khúc Hóa Lộc"), "conf": 1.0},
+    ]
+    edges = ade_grounding._align_html_rows_to_lines(parser, [0.08, 0.18, 0.90, 0.38], scaffold_lines)
+    assert edges is not None and len(edges) == 3
+    assert edges[0] < edges[1] < edges[2]
+
+
+
