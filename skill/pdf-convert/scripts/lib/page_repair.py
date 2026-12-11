@@ -23,6 +23,7 @@ from .ade_grounding import (
     WATERMARK_URL_LINE_RE,
     _norm_tokens,
     extract_visible_body_chars,
+    has_leaked_vision_source,
     is_corrupt_pdf_text_layer,
     iter_ontology_blocks,
     parse_normalized_box,
@@ -446,7 +447,7 @@ def audit_existing_pages(
         if "missing_due_to_step2_failure" in raw_md or _QA_WARNING_RE.search(raw_md):
             _flag(global_pid, "step2_failure")
             continue
-        if THOUGHT_LEAK_RE.search(raw_md):
+        if THOUGHT_LEAK_RE.search(raw_md) or has_leaked_vision_source(raw_md):
             _flag(global_pid, "thought_leak")
             continue
 

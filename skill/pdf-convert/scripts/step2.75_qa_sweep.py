@@ -36,6 +36,7 @@ from lib.ade_grounding import (
     THOUGHT_LEAK_RE,
     WATERMARK_URL_LINE_RE,
     extract_visible_body_chars,
+    has_leaked_vision_source,
     iter_ontology_blocks,
     parse_normalized_box,
 )
@@ -541,7 +542,7 @@ def run_qa(
             continue
 
         # Zero-Omission Gate B: block leaked VLM internal thoughts / system prompt text.
-        if THOUGHT_LEAK_RE.search(content):
+        if THOUGHT_LEAK_RE.search(content) or has_leaked_vision_source(content):
             page_report["hard_issues"].append(
                 _issue("MODEL_THOUGHT_LEAK", "hard", "leaked internal model chain-of-thought or system prompt instruction")
             )

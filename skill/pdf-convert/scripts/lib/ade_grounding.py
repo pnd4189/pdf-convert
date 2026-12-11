@@ -81,6 +81,18 @@ THOUGHT_LEAK_RE = re.compile(
     re.IGNORECASE,
 )
 
+_VALID_VISION_SOURCE_COMMENT_RE = re.compile(
+    r"<!--\s*VISION_SOURCE\s*:\s*[^>]*-->",
+    re.IGNORECASE,
+)
+
+
+def has_leaked_vision_source(text: str) -> bool:
+    """Return True if bare VISION_SOURCE text remains outside valid HTML comments."""
+    if not text or "vision_source" not in text.lower():
+        return False
+    return "vision_source" in _VALID_VISION_SOURCE_COMMENT_RE.sub("", text).lower()
+
 WATERMARK_URL_LINE_RE = re.compile(
     r"(?:https?://|www\.|\b[a-z0-9-]+\.(?:com|net|org|vn|info|edu)\b)",
     re.IGNORECASE,

@@ -880,6 +880,57 @@ def test_render_single_page_png_upscales_tiny_mediabox(tmp_path: Path) -> None:
     assert max(info["width"], info["height"]) >= 1800
 
 
+def test_leaked_bare_vision_source_flagged_in_repair_and_qa(tmp_path: Path) -> None:
+    """Bare VISION_SOURCE prose outside HTML comments triggers thought_leak in repair and MODEL_THOUGHT_LEAK in QA."""
+    import hashlib
+    import importlib.util
+    import fitz
+    from lib.ade_grounding import has_leaked_vision_source
+    from lib.page_repair import audit_existing_pages
+
+    valid_comment = "<!-- VISION_SOURCE: /tmp/page_0.png sha256=" + ("a" * 64) + " -->\n<a id='0-1' box='[0.1, 0.1, 0.9, 0.2]'></a>Nội dung sạch."
+    leaked_body = valid_comment + "\nVISION_SOURCE should be `<a id='0-2' box='[0.1, 0.2, 0.9, 0.3]'></a>`."
+    assert not has_leaked_vision_source(valid_comment)
+    assert has_leaked_vision_source(leaked_body)
+
+    pdf_path = tmp_path / "leak.pdf"
+    doc = fitz.open()
+    p0 = doc.new_page(width=595, height=842)
+    p0.insert_text((72, 90), "Noi dung sach tu vi co hoc day du", fontsize=11)
+    doc.save(str(pdf_path))
+    doc.close()
+
+    with fitz.open(pdf_path) as check_doc:
+        audit = audit_existing_pages({0: {"is_gen2": False, "raw_md": leaked_body, "blocks": None}}, check_doc, 1)
+    assert audit["defects_by_page_1based"].get(1) == "thought_leak"
+
+    spec = importlib.util.spec_from_file_location("qa_sweep_leak", SCRIPTS_DIR / "step2.75_qa_sweep.py")
+    qa_mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(qa_mod)
+
+    md_dir = tmp_path / "md"
+    md_dir.mkdir()
+    png = tmp_path / "page_0.png"
+    png.write_bytes(b"fake-png-leak")
+    sha = hashlib.sha256(png.read_bytes()).hexdigest()
+    (md_dir / "page_0.md").write_text(
+        f"<!-- VISION_SOURCE: {png.resolve()} sha256={sha} -->\n"
+        "<a id='0-1' box='[0.1, 0.1, 0.9, 0.2]'></a>VISION_SOURCE should be written cleanly.\n",
+        encoding="utf-8",
+    )
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({
+        "mode": "safe_pdf_metadata_only",
+        "pages": [1],
+        "rendered_pages": [{"page_id": 0, "png_path": str(png.resolve()), "png_sha256": sha}],
+    }), encoding="utf-8")
+    rep = qa_mod.run_qa(str(md_dir), str(manifest), soft_policy="reject")
+    assert rep["overall_status"] == "HARD_FAIL"
+    assert any(iss["code"] == "MODEL_THOUGHT_LEAK" for iss in rep["pages"]["0"]["hard_issues"])
+
+
+
 
 
 
