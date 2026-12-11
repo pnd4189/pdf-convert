@@ -403,7 +403,7 @@ def _clean_native_pdf_text(raw_text: str) -> tuple[str, int, bool, bool]:
     return joined, len(re.sub(r"\s+", "", joined)), False, is_tcvn
 
 
-def _page_ink_stats(pdf_page: Any) -> tuple[float, int]:
+def _page_ink_stats(pdf_page: Any, *, x_margin: float = 0.08, y_margin: float = 0.08) -> tuple[float, int]:
     """Fast 36-DPI inner-margin background-adaptive ink density + horizontal text-line band count."""
     import fitz
 
@@ -412,8 +412,10 @@ def _page_ink_stats(pdf_page: Any) -> tuple[float, int]:
         w, h = int(pix.width), int(pix.height)
         if w < 10 or h < 10:
             return 0.0, 0
-        x0, x1 = int(w * 0.08), max(int(w * 0.08) + 1, int(w * 0.92))
-        y0, y1 = int(h * 0.08), max(int(h * 0.08) + 1, int(h * 0.92))
+        x0 = int(w * x_margin)
+        x1 = max(x0 + 1, int(w * (1.0 - x_margin)))
+        y0 = int(h * y_margin)
+        y1 = max(y0 + 1, int(h * (1.0 - y_margin)))
         samples = pix.samples
         try:
             import numpy as np
@@ -595,6 +597,10 @@ def audit_existing_pages(
                 salvaged_pids.append(global_pid)
                 continue
             if dark_ink >= 0.006 or (dark_ink >= 0.0035 and ink_bands >= 2):
+                core_dark, _ = _page_ink_stats(pdf_page, x_margin=0.24, y_margin=0.14)
+                if core_dark < 0.005 and core_dark < dark_ink * 0.20:
+                    salvaged_pids.append(global_pid)
+                    continue
                 _flag(global_pid, "empty_page")
                 continue
         elif not has_tbl:

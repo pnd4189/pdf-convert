@@ -519,7 +519,6 @@ def run_qa(
                     (scaf_stats["reliable_lines"] >= 2 and scaf_stats["reliable_chars"] >= 35)
                     or scaf_stats["ruled_multi_cell_tables"] > 0
                     or (scaf_stats["ink_bands"] >= 5 and scaf_stats["dark_ratio"] >= 0.035)
-                    or scaf_stats["dark_ratio"] >= 0.045
                     or scaf_stats["large_blobs"] > 0
                 ):
                     page_report["hard_issues"].append(

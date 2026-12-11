@@ -984,7 +984,7 @@ def test_scanner_ocr_no_edition_mismatch_and_mixed_vision_source_alignment(tmp_p
     assert 3 in loaded and "Page four 1-based" in loaded[3]["raw_md"]
     assert 5 not in loaded  # Corrupted cross-page paste skipped so page 6 is flagged missing_page
 
-    # 3. TRANG TRONG on dark_ratio=0.060 graphic page triggers FALSE_BLANK_PAGE
+    # 3. TRANG TRONG rejects centered graphic (large_blobs > 0) yet accepts photocopy spine-shadow blank page
     spec = importlib.util.spec_from_file_location("qa_sweep_blank_dark", SCRIPTS_DIR / "step2.75_qa_sweep.py")
     qa_mod = importlib.util.module_from_spec(spec)
     assert spec and spec.loader
@@ -996,7 +996,13 @@ def test_scanner_ocr_no_edition_mismatch_and_mixed_vision_source_alignment(tmp_p
     png.write_bytes(b"fake-dark-png")
     sha = hashlib.sha256(png.read_bytes()).hexdigest()
     scaf = tmp_path / "p0.scaffold.json"
-    scaf.write_text(json.dumps({"text_source": "none", "dark_ratio": 0.0603, "lines": [], "tables": [], "visual_blobs": []}), encoding="utf-8")
+    scaf.write_text(json.dumps({
+        "text_source": "none",
+        "dark_ratio": 0.08,
+        "lines": [],
+        "tables": [],
+        "visual_blobs": [{"box": [0.25, 0.25, 0.75, 0.75], "ink_pixels": 50000}],
+    }), encoding="utf-8")
     (md_dir / "page_0.md").write_text(
         f"<!-- VISION_SOURCE: {png.resolve()} sha256={sha} -->\n<!-- TRANG TRỐNG - ĐÃ XÁC MINH -->\n",
         encoding="utf-8",
@@ -1010,6 +1016,28 @@ def test_scanner_ocr_no_edition_mismatch_and_mixed_vision_source_alignment(tmp_p
     rep = qa_mod.run_qa(str(md_dir), str(manifest), soft_policy="reject")
     assert rep["overall_status"] == "HARD_FAIL"
     assert any(iss["code"] == "FALSE_BLANK_PAGE" for iss in rep["pages"]["0"]["hard_issues"])
+
+    # Spine-shadow blank photocopy page: dark_ratio=0.108 on left edge [0.0..0.18], 0 center blobs, 0 lines -> PASS
+    scaf.write_text(json.dumps({
+        "text_source": "none",
+        "dark_ratio": 0.108,
+        "lines": [],
+        "tables": [],
+        "visual_blobs": [{"box": [0.0, 0.0, 0.18, 1.0], "ink_pixels": 95000}],
+    }), encoding="utf-8")
+    rep_spine = qa_mod.run_qa(str(md_dir), str(manifest), soft_policy="reject")
+    assert rep_spine["overall_status"] == "PASS", rep_spine
+
+    # Also verify repair audit salvages blank page with solid left photocopy spine shadow (x < 0.16)
+    spine_pdf = tmp_path / "spine_blank.pdf"
+    sdoc = fitz.open()
+    sp0 = sdoc.new_page(width=595, height=842)
+    sp0.draw_rect(fitz.Rect(0, 0, 95, 842), color=(0, 0, 0), fill=(0, 0, 0))
+    sdoc.save(str(spine_pdf))
+    sdoc.close()
+    with fitz.open(spine_pdf) as rdoc:
+        aud_spine = audit_existing_pages({0: {"is_gen2": True, "raw_md": "", "blocks": []}}, rdoc, 1)
+    assert 1 not in aud_spine["defects_by_page_1based"], aud_spine
 
 
 def test_noisy_scanner_ocr_does_not_flag_dropped_bottom_text(tmp_path: Path) -> None:
