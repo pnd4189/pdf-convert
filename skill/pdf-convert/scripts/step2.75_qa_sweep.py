@@ -329,6 +329,8 @@ def _analyze_scaffold_coverage(scaf_data: dict | None) -> dict:
         if grid_type == "ruled" and rows >= 2 and cols >= 2 and len(cells) >= 6:
             stats["ruled_multi_cell_tables"] += 1
 
+    scaf_w = float(scaf_data.get("width") or 0.0)
+    scaf_h = float(scaf_data.get("height") or 0.0)
     for blob in scaf_data.get("visual_blobs") or []:
         if not isinstance(blob, dict):
             continue
@@ -340,6 +342,12 @@ def _analyze_scaffold_coverage(scaf_data: dict | None) -> dict:
                 if x0 >= 0.80 or x1 <= 0.20 or y0 >= 0.86 or y1 <= 0.14:
                     continue
                 area = max(0.0, x1 - x0) * max(0.0, y1 - y0)
+                ink_px = float(blob.get("ink_pixels") or 0.0)
+                touches_outer_edge = (x0 <= 0.03 or y0 <= 0.03 or x1 >= 0.97 or y1 >= 0.97)
+                if touches_outer_edge and scaf_w > 0 and scaf_h > 0 and ink_px > 0:
+                    fill_ratio = ink_px / max(1.0, area * scaf_w * scaf_h)
+                    if fill_ratio < 0.12:
+                        continue
                 if area >= 0.04:
                     stats["large_blobs"] += 1
             except (TypeError, ValueError):

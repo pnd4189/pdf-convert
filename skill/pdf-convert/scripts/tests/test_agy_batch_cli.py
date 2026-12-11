@@ -1028,6 +1028,22 @@ def test_scanner_ocr_no_edition_mismatch_and_mixed_vision_source_alignment(tmp_p
     rep_spine = qa_mod.run_qa(str(md_dir), str(manifest), soft_policy="reject")
     assert rep_spine["overall_status"] == "PASS", rep_spine
 
+    # Hollow outer-border L-frame on 250-DPI blank photocopy page (038 p3 regression: 2.8% & 8.6% fill) -> PASS
+    scaf.write_text(json.dumps({
+        "width": 1458,
+        "height": 2040,
+        "text_source": "ink_projection_fallback",
+        "dark_ratio": 0.1091,
+        "lines": [{"box": [0.02, 0.1 * i, 0.2, 0.1 * i + 0.05], "text": ""} for i in range(4)],
+        "tables": [],
+        "visual_blobs": [
+            {"box": [0.0144, 0.0049, 0.98628, 0.72598], "ink_pixels": 59114},
+            {"box": [0.01372, 0.73578, 0.50137, 0.98284], "ink_pixels": 30797},
+        ],
+    }), encoding="utf-8")
+    rep_lframe = qa_mod.run_qa(str(md_dir), str(manifest), soft_policy="reject")
+    assert rep_lframe["overall_status"] == "PASS", rep_lframe
+
     # Also verify repair audit salvages blank page with solid left photocopy spine shadow (x < 0.16)
     spine_pdf = tmp_path / "spine_blank.pdf"
     sdoc = fitz.open()
