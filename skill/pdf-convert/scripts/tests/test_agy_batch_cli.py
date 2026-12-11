@@ -1086,6 +1086,70 @@ def test_noisy_scanner_ocr_does_not_flag_dropped_bottom_text(tmp_path: Path) -> 
     assert 1 not in audit["defects_by_page_1based"], audit
 
 
+def test_glued_thought_svg_leak_and_orphan_td_rehydration(tmp_path: Path) -> None:
+    """Catch glued thought/SVG leaks, orphan <td> without <table>, noisy symbol mojibake, and rewrite Gen2 non-table cell IDs."""
+    import fitz
+    from lib.ade_grounding import THOUGHT_LEAK_RE
+    from lib.page_repair import _is_noisy_scanner_ocr, audit_existing_pages, rehydrate_salvaged_page
+
+    # 1. Glued legacy streaming thought leaks, English VLM meta-phrases, and SVG <rect>/<text> OCR leaks
+    for leaked in [
+        "valthought\nOkay, I see the image now.",
+        "om.ığımthought\nThe text is pure paragraphs.",
+        "Wait, the image is entirely text. Let me extract the text.",
+        "Output ONLY the ADE Markdown for this page.",
+        '<rect id="3" x="146" y="247" width="10" height="24"/>',
+        '<text id="3" x="146" y="247" width="10" height="24">Muốn là được.</text>',
+    ]:
+        assert THOUGHT_LEAK_RE.search(leaked), f"Expected THOUGHT_LEAK_RE match: {leaked!r}"
+
+    for clean in [
+        "Luận giải cung Tài Bạch và cung Quan Lộc theo Tử Vi Đẩu Số Tinh Thành 紫微斗數精成.",
+        "Thoughtful commentary in an English citation about traditional astrology.",
+    ]:
+        assert not THOUGHT_LEAK_RE.search(clean), f"Unexpected THOUGHT_LEAK_RE match: {clean!r}"
+
+    # 2. Punctuation/stray-accent scanner mojibake (038 p454 regression) vs clean Vietnamese & bilingual CJK-VN
+    mojibake_p454 = (
+        "11II ' 丨圆 I丨丨|丨|■'丨[[丽I ầ ^ Ề ỈỄ Ề 'ễ = &£| 二 ẵ* 3- s .名 8 .這 rs 2 ^ ^ ^5 ^ «2 c= = 1?二=« "
+        "'r^, o> Ề ễỄ ễềầ I 二 € Ov 1 ' ^ ề Ề - ì i oo ỉề ỉỄ ' ^ ầ 1 s ấ l l l ì i s . = 卜 l i í ỉ - í í ^ ^ £ 'O ^ ễ ế ' ^ Ễ ĩ"
+    )
+    assert _is_noisy_scanner_ocr(mojibake_p454)
+    clean_bilingual = (
+        "紫微斗數精成 Tập 2: Cung Tử nữ can Kỷ làm Vũ khúc Hóa lộc nhập cung Tài bạch, "
+        "ứng với tiền kiếm được do thế hệ sau, chủ tự bản thân đi kiếm tiền và dạy học rất phù hợp. " * 3
+    )
+    assert not _is_noisy_scanner_ocr(clean_bilingual)
+
+    # 3. Orphan <td> without <table> flagged as ungrounded_table; Gen2 non-table block rewrites cell IDs to local_pid
+    pdf_path = tmp_path / "orphan_td.pdf"
+    doc = fitz.open()
+    doc.new_page(width=595, height=842).insert_text((72, 90), "Noi dung binh thuong", fontsize=11)
+    doc.save(str(pdf_path))
+    doc.close()
+
+    with fitz.open(pdf_path) as check_doc:
+        aud = audit_existing_pages(
+            {0: {"is_gen2": True, "raw_md": "<tr><td id='170-c0'>Cell</td></tr></table>", "blocks": [{"type": "text"}]}},
+            check_doc,
+            1,
+        )
+    assert aud["defects_by_page_1based"].get(1) == "ungrounded_table"
+
+    rehydrated, _ = rehydrate_salvaged_page(
+        {
+            "is_gen2": True,
+            "blocks": [
+                {"type": "text", "box": [0.1, 0.1, 0.9, 0.3], "text": "Intro\n<table id='170-t0'><tr><td id='170-c0'>A</td></tr></table>"},
+            ],
+        },
+        local_pid=22,
+    )
+    assert "id='22-t0'" in rehydrated and "id='22-c0'" in rehydrated
+    assert "170-t0" not in rehydrated and "170-c0" not in rehydrated
+
+
+
 
 
 

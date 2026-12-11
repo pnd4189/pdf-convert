@@ -358,16 +358,30 @@ def _nfc_and_cjk_tokens(text: str) -> list[str]:
 
 
 def _is_noisy_scanner_ocr(text: str) -> bool:
-    """Detect corrupted Tesseract/scanner OCR text layers (Greek mojibake or digit-in-word noise)."""
+    """Detect corrupted Tesseract/scanner OCR text layers (Greek, digit-in-word, or symbol/single-char mojibake)."""
     if not text:
         return False
     if len(re.findall(r"[\u0370-\u03ff]", text)) >= 2:
         return True
-    raw_words = _ALNUM_WORD_RE.findall(unicodedata.normalize("NFC", text).lower())
+    norm = unicodedata.normalize("NFC", text).lower()
+    raw_words = _ALNUM_WORD_RE.findall(norm)
     if len(raw_words) >= 20:
         mixed_alnum = sum(1 for w in raw_words if any(c.isalpha() for c in w) and any(c.isdigit() for c in w))
         if (mixed_alnum / len(raw_words)) >= 0.05:
             return True
+    non_ws = re.sub(r"\s+", "", norm)
+    if len(non_ws) >= 120:
+        alpha_cjk_chars = (
+            sum(len(w) for w in re.findall(r"[a-zà-ỹ]{2,}", norm))
+            + len(re.findall(r"[\u4e00-\u9fff]", norm))
+        )
+        if (alpha_cjk_chars / len(non_ws)) < 0.48:
+            return True
+        non_cjk_toks = [t for t in norm.split() if not re.search(r"[\u4e00-\u9fff]", t)]
+        if len(non_cjk_toks) >= 30:
+            one_char = sum(1 for t in non_cjk_toks if len(re.sub(r"[^\w]", "", t)) <= 1)
+            if (one_char / len(non_cjk_toks)) > 0.35:
+                return True
     return False
 
 
@@ -506,7 +520,7 @@ def audit_existing_pages(
         n_tbl_id = len(_TABLE_ID_RE.findall(raw_md))
         n_td = len(_TD_TAG_RE.findall(raw_md))
         n_td_id = len(_TD_WITH_ID_RE.findall(raw_md))
-        if has_md_table or (n_tbl > n_tbl_id) or (n_td > n_td_id):
+        if has_md_table or (n_tbl > n_tbl_id) or (n_td > n_td_id) or (n_tbl == 0 and n_td > 0):
             _flag(global_pid, "ungrounded_table")
             continue
 
@@ -694,7 +708,11 @@ def rehydrate_salvaged_page(
                         "cells": blk["cells"],
                     })
             else:
-                rendered = b_text
+                rendered = (
+                    _rewrite_table_and_cell_ids(b_text, local_pid, counters)
+                    if (_TABLE_HTML_RE.search(b_text) or _TD_TAG_RE.search(b_text))
+                    else b_text
+                )
 
             for ag in blk.get("atomic") or []:
                 if ag.get("box"):

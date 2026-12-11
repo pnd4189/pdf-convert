@@ -72,9 +72,18 @@ MAX_TABLE_SPAN = 200
 THOUGHT_LEAK_RE = re.compile(
     r"(?:"
     r"(?:^|\n|\.\d+|\.[a-zà-ỹ]{1,4}-)\s*>?\s*thought\b"
+    r"|thought\s*\n\s*(?:Okay\b|The\s+(?:text|image|page)\b|I\s+(?:can|see|have|need|will)\b|Let(?:'s|\s+me)\b|Excellent\b|Wait,|Here\s+is\b|First,|Page\s+\d)"
     r"|CRITICAL\s+INSTRUCTION\s+\d+"
     r"|I\s+have\s+received\s+the\s+image\.?\s+Now\s+I\s+need"
+    r"|I\s+(?:can\s+)?see\s+the\s+image\s+now\b"
     r"|Let'?s\s+analyze\s+the\s+image\s+(?:carefully|first|and\s+extract)"
+    r"|Let(?:'s|\s+me)\s+(?:carefully\s+)?(?:transcribe|extract\s+the\s+text|construct\s+the\s+ADE|do\s+OCR\s+on\s+the\s+image|review\s+the\s+image\s+text)"
+    r"|output\s+ONLY\s+the\s+ADE\s+Markdown"
+    r"|into\s+(?:visually\s+grounded\s+)?(?:ADE\s+)?(?:markdown|format|anchor)\s+(?:as\s+specified|with\s+(?:anchors|bounding\s+boxes))"
+    r"|OCR\s+engine\s+mode\s+on"
+    r"|Wait,\s+the\s+image\s+is\b"
+    r"|<rect\b[^>]*\b(?:x|y|width|height)\s*="
+    r"|<text\b[^>]*\bx\s*=\s*['\"]?\d+"
     r"|extracting\s+visually\s+grounded\s+markdown"
     r"|Here\s+is\s+the\s+(?:verbatim|visually\s+grounded|extracted)\s+(?:ADE\s+)?markdown"
     r")",
