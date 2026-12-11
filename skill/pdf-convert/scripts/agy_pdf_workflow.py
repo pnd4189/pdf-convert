@@ -21,7 +21,23 @@ from pathlib import Path
 
 VENV_CANDIDATE = Path.home() / ".claude/skills/.venv/bin/python3"
 PYTHON_EXE = str(VENV_CANDIDATE) if VENV_CANDIDATE.is_file() else sys.executable
-CLI = str(Path(__file__).resolve().parent / "agy_batch_cli.py")
+def _resolve_cli_path() -> str:
+    if "__file__" in globals():
+        cand = Path(__file__).resolve().parent / "agy_batch_cli.py"
+        if cand.is_file():
+            return str(cand)
+    for cand in (
+        Path(args["cli_path"]) if "args" in globals() and isinstance(args, dict) and args.get("cli_path") else None,
+        Path.home() / ".gemini/config/skills/pdf-convert/scripts/agy_batch_cli.py",
+        Path.home() / "VIBE_CODING/1. OTHERS/pdf-convert/skill/pdf-convert/scripts/agy_batch_cli.py",
+        Path.cwd() / "skill/pdf-convert/scripts/agy_batch_cli.py",
+    ):
+        if cand is not None and cand.is_file():
+            return str(cand.resolve())
+    raise FileNotFoundError("Cannot locate agy_batch_cli.py")
+
+
+CLI = _resolve_cli_path()
 
 state_root = str(args["state_root"])
 max_pages = int(args.get("max_pages", 0))

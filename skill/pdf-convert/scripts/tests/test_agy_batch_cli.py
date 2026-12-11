@@ -1149,6 +1149,48 @@ def test_glued_thought_svg_leak_and_orphan_td_rehydration(tmp_path: Path) -> Non
     assert "170-t0" not in rehydrated and "170-c0" not in rehydrated
 
 
+def test_agy_pdf_workflow_runs_without_dunder_file(tmp_path: Path) -> None:
+    """agy_pdf_workflow.py must resolve agy_batch_cli.py cleanly when run_workflow omits __file__."""
+    import ast
+    import asyncio
+    from unittest.mock import patch
+
+    wf_path = SCRIPTS_DIR / "agy_pdf_workflow.py"
+    state_dir = tmp_path / "wf-state"
+    state_dir.mkdir()
+    replies = [
+        {"status": "done", "reason": "all complete", "temp_bytes": 0},
+        {"health": "DONE — all 1/1 books complete", "temp_bytes": 0},
+    ]
+
+    async def fake_spawn(*argv, **kwargs):
+        if "--json-out" in argv:
+            out_p = Path(argv[argv.index("--json-out") + 1])
+            out_p.write_text(json.dumps(replies.pop(0)), encoding="utf-8")
+
+        class _Proc:
+            returncode = 0
+
+            async def communicate(self):
+                return b"", b""
+
+        return _Proc()
+
+    code = compile(wf_path.read_text(encoding="utf-8"), str(wf_path), "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+    env = {
+        "args": {"state_root": str(state_dir), "all_neon": True},
+        "phase": lambda _x: None,
+        "log": lambda _x: None,
+    }
+    assert "__file__" not in env
+    with patch("asyncio.create_subprocess_exec", side_effect=fake_spawn):
+        asyncio.run(eval(code, env))
+    assert env["CLI"].endswith("agy_batch_cli.py")
+    assert Path(env["CLI"]).is_file()
+    assert replies == []
+
+
+
 
 
 
