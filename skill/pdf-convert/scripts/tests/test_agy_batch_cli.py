@@ -1012,6 +1012,37 @@ def test_scanner_ocr_no_edition_mismatch_and_mixed_vision_source_alignment(tmp_p
     assert any(iss["code"] == "FALSE_BLANK_PAGE" for iss in rep["pages"]["0"]["hard_issues"])
 
 
+def test_noisy_scanner_ocr_does_not_flag_dropped_bottom_text(tmp_path: Path) -> None:
+    """Scanner OCR garbage with digit-in-word noise must not trigger dropped_bottom_text on clean Vietnamese markdown."""
+    import fitz
+    from lib.page_repair import audit_existing_pages
+
+    pdf_path = tmp_path / "noisy_bottom.pdf"
+    doc = fitz.open()
+    p0 = doc.new_page(width=595, height=842)
+    for i in range(14):
+        p0.insert_text(
+            (72, 80 + i * 24),
+            f"3- Tu h6a Ii tam Ive Tai bach cung h6a Kt t01 cung gQi la Ki xuat c6 tiAn tai se t6n that hu6ng {i}",
+            fontsize=10,
+        )
+    doc.save(str(pdf_path))
+    doc.close()
+
+    clean_md = " ".join(
+        f"Sinh số cung trong hệ thống phi tinh phi cung hóa xuất định được mất mệnh tài quan điền {i}"
+        for i in range(10)
+    )
+    with fitz.open(pdf_path) as check_doc:
+        audit = audit_existing_pages(
+            {0: {"is_gen2": True, "raw_md": clean_md, "blocks": [{"type": "text"}]}},
+            check_doc,
+            1,
+        )
+    assert 1 not in audit["defects_by_page_1based"], audit
+
+
+
 
 
 

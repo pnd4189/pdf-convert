@@ -357,6 +357,20 @@ def _nfc_and_cjk_tokens(text: str) -> list[str]:
     return re.findall(r"[a-zà-ỹ]{2,}", norm) + re.findall(r"[\u4e00-\u9fff]", norm)
 
 
+def _is_noisy_scanner_ocr(text: str) -> bool:
+    """Detect corrupted Tesseract/scanner OCR text layers (Greek mojibake or digit-in-word noise)."""
+    if not text:
+        return False
+    if len(re.findall(r"[\u0370-\u03ff]", text)) >= 2:
+        return True
+    raw_words = _ALNUM_WORD_RE.findall(unicodedata.normalize("NFC", text).lower())
+    if len(raw_words) >= 20:
+        mixed_alnum = sum(1 for w in raw_words if any(c.isalpha() for c in w) and any(c.isdigit() for c in w))
+        if (mixed_alnum / len(raw_words)) >= 0.05:
+            return True
+    return False
+
+
 def _is_clean_vn_pdf_text(text: str) -> tuple[bool, set[str]]:
     """Return (True, unique_vn_diacritic_words) only for clean native Unicode Vietnamese PDF text."""
     norm = unicodedata.normalize("NFC", text).lower()
@@ -522,12 +536,13 @@ def audit_existing_pages(
             if visible_body_chars == 0 and (not has_non_margin_ontology or pdf_native_chars >= 200):
                 _flag(global_pid, "empty_page")
                 continue
+            is_legacy_or_noisy = is_tcvn3 or _is_noisy_scanner_ocr(cleaned_pdf_text)
             if not has_figure_ontology:
-                trunc_ratio = 0.38 if is_tcvn3 else 0.52
+                trunc_ratio = 0.38 if is_legacy_or_noisy else 0.52
                 if visible_body_chars < max(15, int(pdf_native_chars * trunc_ratio)):
                     _flag(global_pid, "truncated_text")
                     continue
-                if not is_tcvn3 and visible_body_chars < int(pdf_native_chars * 0.75):
+                if not is_legacy_or_noisy and visible_body_chars < int(pdf_native_chars * 0.75):
                     ptoks = _nfc_and_cjk_tokens(cleaned_pdf_text)
                     if len(ptoks) >= 40:
                         mtoks = set(_nfc_and_cjk_tokens(md_no_wm))
@@ -535,7 +550,7 @@ def audit_existing_pages(
                         if (sum(1 for t in tail if t in mtoks) / len(tail)) < 0.20:
                             _flag(global_pid, "dropped_bottom_text")
                             continue
-            if not is_tcvn3 and pdf_native_chars >= 160:
+            if not is_legacy_or_noisy and pdf_native_chars >= 160:
                 ok_vn, p_vn = _is_clean_vn_pdf_text(cleaned_pdf_text)
                 if ok_vn and len(p_vn) >= 12:
                     m_norm = unicodedata.normalize("NFC", raw_md).lower()
