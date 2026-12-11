@@ -500,6 +500,14 @@ def audit_existing_pages(
                         if (sum(1 for t in tail if t in mtoks) / len(tail)) < 0.20:
                             _flag(global_pid, "dropped_bottom_text")
                             continue
+            if not is_tcvn3 and pdf_native_chars >= 160:
+                ptoks_all = _nfc_and_cjk_tokens(cleaned_pdf_text)
+                if len(ptoks_all) >= 35:
+                    p_unique = set(ptoks_all)
+                    m_unique = set(_nfc_and_cjk_tokens(raw_md))
+                    if (len(p_unique & m_unique) / len(p_unique)) < 0.35:
+                        _flag(global_pid, "edition_mismatch")
+                        continue
             salvaged_pids.append(global_pid)
             continue
 
@@ -532,7 +540,7 @@ def audit_existing_pages(
             if is_wm_only and dark_ink < 0.045 and ink_bands <= 8:
                 salvaged_pids.append(global_pid)
                 continue
-            if dark_ink >= 0.004 or ink_bands >= 2:
+            if dark_ink >= 0.006 or (dark_ink >= 0.0035 and ink_bands >= 2):
                 _flag(global_pid, "empty_page")
                 continue
         elif not has_tbl:

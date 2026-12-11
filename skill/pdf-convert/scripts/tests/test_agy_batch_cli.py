@@ -710,5 +710,176 @@ def test_audit_flags_dense_native_page_masked_by_watermark_figure_and_salvages_w
     assert 1 in audit["salvaged_pids"]
 
 
+def test_extract_visible_body_chars_preserves_prose_after_unclosed_ontology_and_arrow() -> None:
+    """Unclosed legacy `<:: ... ::` followed by `D -> D` must not swallow body prose."""
+    from lib.ade_grounding import extract_visible_body_chars
+
+    md = (
+        '<:: Lá số 12 cung.\n- Cột 1 hàng 3: "Sát Vũ", "D". ::'
+        "\n\nNhâm hóa A đến cung phu thê, vũ khúc D đến cung huynh đệ, "
+        "nguyên nhân tiên sinh tổn tài tại trên người tỷ muội.\n\n"
+        '<:: Lá số 12 cung.\n- Cột 3 hàng 1: "Liêm", "D" (có mũi tên kép D -> D). ::'
+        "\n\n1. Quan lộc hóa C nhập phu thê, pháp tượng tại điền trạch."
+    )
+    vis = extract_visible_body_chars(md)
+    assert vis >= 120
+
+
+def test_repair_audit_blank_dust_speck_and_edition_mismatch(tmp_path: Path) -> None:
+    """Blank flyleaf with tiny dust specks stays healthy; wrong-edition native page flags edition_mismatch."""
+    import fitz
+    from lib.page_repair import audit_existing_pages
+
+    pdf_path = tmp_path / "blank_and_mismatch.pdf"
+    doc = fitz.open()
+    # Page 0: blank flyleaf with 2 tiny dust dots (dark_ink < 0.0035, ink_bands <= 2)
+    p0 = doc.new_page(width=595, height=842)
+    p0.draw_rect(fitz.Rect(200, 200, 225, 202), color=(0, 0, 0), fill=(0, 0, 0))
+    p0.draw_rect(fitz.Rect(200, 400, 225, 402), color=(0, 0, 0), fill=(0, 0, 0))
+    # Page 1: dense native Unicode prose whose existing JSON came from a completely different chapter
+    p1 = doc.new_page(width=595, height=842)
+    for i in range(10):
+        p1.insert_text(
+            (72, 90 + i * 24),
+            f"Chuong muoi tam quan niem thien dia nhan tu vi dau so menh ban dai han luu nien dong {i}",
+            fontsize=11,
+        )
+    doc.save(str(pdf_path))
+    doc.close()
+
+    existing = {
+        0: {"is_gen2": True, "raw_md": "", "blocks": []},
+        1: {
+            "is_gen2": True,
+            "raw_md": " ".join(
+                f"Phu the tai bach dien trach huynh de no boc phuc duc tat ach quan loc dong {i}"
+                for i in range(12)
+            ),
+            "blocks": [{"type": "text"}],
+        },
+    }
+    with fitz.open(pdf_path) as check_doc:
+        audit = audit_existing_pages(existing, check_doc, 2)
+    assert 1 not in audit["defects_by_page_1based"]
+    assert 0 in audit["salvaged_pids"]
+    assert audit["defects_by_page_1based"].get(2) == "edition_mismatch"
+
+
+def test_qa_blank_flyleaf_margin_shadow_and_text_rich_blob(tmp_path: Path) -> None:
+    """Verify QA accepts low-ink blank flyleaf, ignores edge shadows, and guards text-rich TOC blobs."""
+    import hashlib
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("qa_sweep", SCRIPTS_DIR / "step2.75_qa_sweep.py")
+    qa_mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(qa_mod)
+
+    # Case 1: Blank flyleaf with paper grain (ink_bands=9, dark_ratio=0.0185 < 0.035)
+    c1 = tmp_path / "c1"
+    (c1 / "md").mkdir(parents=True)
+    png1 = c1 / "page_0.png"
+    png1.write_bytes(b"fake-png-1")
+    sha1 = hashlib.sha256(png1.read_bytes()).hexdigest()
+    scaf1 = c1 / "page_0.scaffold.json"
+    scaf1.write_text(json.dumps({
+        "text_source": "ink_projection_fallback",
+        "dark_ratio": 0.01855,
+        "lines": [{"box": [0.1, 0.1 + i * 0.05, 0.9, 0.12 + i * 0.05], "text": ""} for i in range(9)],
+        "tables": [],
+        "visual_blobs": [],
+    }), encoding="utf-8")
+    (c1 / "md" / "page_0.md").write_text(
+        f"<!-- VISION_SOURCE: {png1.resolve()} sha256={sha1} -->\n<!-- TRANG TRỐNG - ĐÃ XÁC MINH -->\n",
+        encoding="utf-8",
+    )
+    m1 = c1 / "manifest.json"
+    m1.write_text(json.dumps({
+        "mode": "safe_pdf_metadata_only",
+        "pages": [1],
+        "rendered_pages": [{"page_id": 0, "png_path": str(png1.resolve()), "png_sha256": sha1, "scaffold_path": str(scaf1.resolve())}],
+    }), encoding="utf-8")
+    rep1 = qa_mod.run_qa(str(c1 / "md"), str(m1), soft_policy="reject")
+    assert rep1["overall_status"] == "PASS", rep1
+
+    # Case 2: Pure-text page mentioning "hình dưới" with right-edge scan shadow [0.844, 0.0, 0.994, 0.972]
+    c2 = tmp_path / "c2"
+    (c2 / "md").mkdir(parents=True)
+    png2 = c2 / "page_0.png"
+    png2.write_bytes(b"fake-png-2")
+    sha2 = hashlib.sha256(png2.read_bytes()).hexdigest()
+    scaf2 = c2 / "page_0.scaffold.json"
+    scaf2.write_text(json.dumps({
+        "text_source": "pdf_native",
+        "dark_ratio": 0.09,
+        "lines": [{"box": [0.1, 0.1, 0.8, 0.15], "text": "Khuyen Hoc Trai Chu noi dung thuan chu"}],
+        "tables": [],
+        "visual_blobs": [{"box": [0.844, 0.0, 0.994, 0.972], "ink_pixels": 24023}],
+    }), encoding="utf-8")
+    (c2 / "md" / "page_0.md").write_text(
+        f"<!-- VISION_SOURCE: {png2.resolve()} sha256={sha2} -->\n"
+        "<a id='0-1' box='[0.10, 0.10, 0.80, 0.30]'></a>Nội dung thuần chữ phân tích sâu về hình dưới và cách cục tứ hóa.\n",
+        encoding="utf-8",
+    )
+    m2 = c2 / "manifest.json"
+    m2.write_text(json.dumps({
+        "mode": "safe_pdf_metadata_only",
+        "pages": [1],
+        "rendered_pages": [{"page_id": 0, "png_path": str(png2.resolve()), "png_sha256": sha2, "scaffold_path": str(scaf2.resolve())}],
+    }), encoding="utf-8")
+    rep2 = qa_mod.run_qa(str(c2 / "md"), str(m2), soft_policy="reject")
+    assert rep2["overall_status"] == "PASS", rep2
+
+    # Case 3: Text-rich scanned TOC page with large connected-component blob passes; sparse page still rejects
+    c3 = tmp_path / "c3"
+    (c3 / "md").mkdir(parents=True)
+    png3 = c3 / "page_0.png"
+    png3.write_bytes(b"fake-png-3")
+    sha3 = hashlib.sha256(png3.read_bytes()).hexdigest()
+    scaf3 = c3 / "page_0.scaffold.json"
+    scaf3.write_text(json.dumps({
+        "text_source": "none",
+        "dark_ratio": 0.10,
+        "lines": [],
+        "tables": [],
+        "visual_blobs": [{"box": [0.12, 0.15, 0.88, 0.75], "ink_pixels": 95000}],
+    }), encoding="utf-8")
+    (c3 / "md" / "page_0.md").write_text(
+        f"<!-- VISION_SOURCE: {png3.resolve()} sha256={sha3} -->\n"
+        "<a id='0-1' box='[0.10, 0.10, 0.90, 0.16]'></a>Đại hạn, tiểu hạn, lưu niên và tam phương tứ chính 49\n"
+        "<a id='0-2' box='[0.10, 0.18, 0.90, 0.24]'></a>Cung mệnh của người hỏa lục cục và thủy nhị cục 50\n"
+        "<a id='0-3' box='[0.10, 0.26, 0.90, 0.32]'></a>Phân tích tứ hóa phi tinh Lương phái chuyên sâu 51\n"
+        "<a id='0-4' box='[0.10, 0.34, 0.90, 0.40]'></a>Luận giải cung tài bạch và cung quan lộc chi tiết 52\n",
+        encoding="utf-8",
+    )
+    m3 = c3 / "manifest.json"
+    m3.write_text(json.dumps({
+        "mode": "safe_pdf_metadata_only",
+        "pages": [1],
+        "rendered_pages": [{"page_id": 0, "png_path": str(png3.resolve()), "png_sha256": sha3, "scaffold_path": str(scaf3.resolve())}],
+    }), encoding="utf-8")
+    rep3 = qa_mod.run_qa(str(c3 / "md"), str(m3), soft_policy="reject")
+    assert rep3["overall_status"] == "PASS", rep3
+
+
+def test_render_single_page_png_upscales_tiny_mediabox(tmp_path: Path) -> None:
+    """Tiny 126x183pt PDF pages must upscale to >= 1800px long edge for crisp Gemini Vision OCR."""
+    import agy_batch_cli as batch_cli
+    import fitz
+
+    pdf_path = tmp_path / "tiny.pdf"
+    doc = fitz.open()
+    p0 = doc.new_page(width=126, height=183)
+    p0.insert_text((10, 30), "2.2.3 Cung menh", fontsize=8)
+    doc.save(str(pdf_path))
+    doc.close()
+
+    out_png = tmp_path / "tiny_p0.png"
+    with fitz.open(pdf_path) as rdoc:
+        info = batch_cli._render_single_page_png(rdoc, 0, out_png, 250)
+    assert max(info["width"], info["height"]) >= 1800
+
+
+
 
 

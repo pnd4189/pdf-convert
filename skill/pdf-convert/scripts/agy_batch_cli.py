@@ -370,6 +370,11 @@ def _render_single_page_png(pdf_doc: Any, page_index: int, png_path: Path, dpi: 
         scale = dpi / 72.0
         w_est = int(math.ceil(page.rect.width * scale))
         h_est = int(math.ceil(page.rect.height * scale))
+        min_long_edge = 1800
+        if max(w_est, h_est) < min_long_edge and max(page.rect.width, page.rect.height) > 1:
+            scale = min_long_edge / max(page.rect.width, page.rect.height)
+            w_est = int(math.ceil(page.rect.width * scale))
+            h_est = int(math.ceil(page.rect.height * scale))
         if w_est * h_est > PIXELS_PER_PAGE:
             scale *= (PIXELS_PER_PAGE / max(1, w_est * h_est)) ** 0.5
             dpi = max(120, int(round(scale * 72.0)))

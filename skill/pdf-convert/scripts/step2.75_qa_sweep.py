@@ -334,7 +334,11 @@ def _analyze_scaffold_coverage(scaf_data: dict | None) -> dict:
         bb = blob.get("box")
         if isinstance(bb, list) and len(bb) == 4:
             try:
-                area = max(0.0, float(bb[2]) - float(bb[0])) * max(0.0, float(bb[3]) - float(bb[1]))
+                x0, y0, x1, y1 = float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3])
+                # Ignore narrow scan-binding shadows or edge border strips hugging page margins.
+                if x0 >= 0.80 or x1 <= 0.20 or y0 >= 0.86 or y1 <= 0.14:
+                    continue
+                area = max(0.0, x1 - x0) * max(0.0, y1 - y0)
                 if area >= 0.04:
                     stats["large_blobs"] += 1
             except (TypeError, ValueError):
@@ -513,7 +517,7 @@ def run_qa(
                 if (
                     (scaf_stats["reliable_lines"] >= 2 and scaf_stats["reliable_chars"] >= 35)
                     or scaf_stats["ruled_multi_cell_tables"] > 0
-                    or scaf_stats["ink_bands"] >= 5
+                    or (scaf_stats["ink_bands"] >= 5 and scaf_stats["dark_ratio"] >= 0.035)
                 ):
                     page_report["hard_issues"].append(
                         _issue(
@@ -719,14 +723,17 @@ def run_qa(
                 "[CRITICAL] CV phát hiện đường chéo/mũi tên chồng lên bảng nhưng thiếu ontology "
                 "`<:: mô tả chi tiết : figure ::>`."
             )
-        if scaffold_large_blobs > 0 and not non_margin_ontology and not has_html_table:
+        # Connected-component visual_blobs on scanned pages can merge TOC dotted leaders or
+        # watermark banners; only treat large_blobs as missing-figure evidence when page body text is sparse.
+        sparse_text_page = visible_body_chars < 140 and len(anchors) < 4
+        if scaffold_large_blobs > 0 and sparse_text_page and not non_margin_ontology and not has_html_table:
             issues.append(
                 f"[CRITICAL] CV phát hiện vùng đồ họa/logo/con dấu lớn ({scaffold_large_blobs} vùng) "
                 "nhưng trang chưa có ontology `<:: ... : figure/logo/attestation ::>`."
             )
         has_cv_visual_signal = (
             scaf_data is None
-            or scaffold_large_blobs > 0
+            or (scaffold_large_blobs > 0 and sparse_text_page)
             or bool(page_candidates)
             or scaffold_needs_figure
         )

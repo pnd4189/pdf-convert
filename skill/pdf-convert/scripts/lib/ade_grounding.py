@@ -117,8 +117,9 @@ def is_corrupt_pdf_text_layer(text: str) -> tuple[bool, bool]:
 
 _HTML_COMMENT_STRIP_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 _ONTOLOGY_STRIP_RE = re.compile(r"<::[\s\S]*?::>")
+_LEGACY_UNCLOSED_ONTOLOGY_STRIP_RE = re.compile(r"<::[\s\S]*?::(?!>)")
 _FIGURE_TAG_STRIP_RE = re.compile(r"<figure\b[^>]*>[\s\S]*?</figure>", re.IGNORECASE)
-_HTML_TAG_STRIP_RE = re.compile(r"<[^>]+>")
+_HTML_TAG_STRIP_RE = re.compile(r"</?[a-zA-Z!][^>]*>")
 _MD_NOISE_STRIP_RE = re.compile(r"[#*_`~>|—–\-\s]+")
 
 
@@ -128,6 +129,7 @@ def extract_visible_body_chars(content: str) -> int:
         return 0
     cleaned = _HTML_COMMENT_STRIP_RE.sub("", content)
     cleaned = _ONTOLOGY_STRIP_RE.sub("", cleaned)
+    cleaned = _LEGACY_UNCLOSED_ONTOLOGY_STRIP_RE.sub("", cleaned)
     cleaned = _FIGURE_TAG_STRIP_RE.sub("", cleaned)
     cleaned = _HTML_TAG_STRIP_RE.sub("", cleaned)
     cleaned = LEADER_PUNCT_RE.sub("", cleaned)
