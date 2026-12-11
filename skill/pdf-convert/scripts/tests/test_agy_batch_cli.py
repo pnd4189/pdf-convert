@@ -736,14 +736,19 @@ def test_repair_audit_blank_dust_speck_and_edition_mismatch(tmp_path: Path) -> N
     p0 = doc.new_page(width=595, height=842)
     p0.draw_rect(fitz.Rect(200, 200, 225, 202), color=(0, 0, 0), fill=(0, 0, 0))
     p0.draw_rect(fitz.Rect(200, 400, 225, 402), color=(0, 0, 0), fill=(0, 0, 0))
-    # Page 1: dense native Unicode prose whose existing JSON came from a completely different chapter
+    # Page 1: dense native Unicode Vietnamese prose whose existing JSON came from a completely different chapter
     p1 = doc.new_page(width=595, height=842)
+    font_candidates = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+    ]
+    vn_font = next((f for f in font_candidates if Path(f).is_file()), None)
     for i in range(10):
-        p1.insert_text(
-            (72, 90 + i * 24),
-            f"Chuong muoi tam quan niem thien dia nhan tu vi dau so menh ban dai han luu nien dong {i}",
-            fontsize=11,
-        )
+        line_txt = f"Chương mười tám quan niệm thiên địa nhân tử vi đẩu số mệnh bàn đại hạn lưu niên dòng {i}"
+        if vn_font:
+            p1.insert_text((72, 90 + i * 24), line_txt, fontsize=10, fontname="vnf", fontfile=vn_font)
+        else:
+            p1.insert_text((72, 90 + i * 24), line_txt, fontsize=10)
     doc.save(str(pdf_path))
     doc.close()
 
@@ -752,7 +757,7 @@ def test_repair_audit_blank_dust_speck_and_edition_mismatch(tmp_path: Path) -> N
         1: {
             "is_gen2": True,
             "raw_md": " ".join(
-                f"Phu the tai bach dien trach huynh de no boc phuc duc tat ach quan loc dong {i}"
+                f"Phu thê tài bạch điền trạch huynh đệ nô bộc phúc đức tật ách quan lộc dòng {i}"
                 for i in range(12)
             ),
             "blocks": [{"type": "text"}],
@@ -762,7 +767,8 @@ def test_repair_audit_blank_dust_speck_and_edition_mismatch(tmp_path: Path) -> N
         audit = audit_existing_pages(existing, check_doc, 2)
     assert 1 not in audit["defects_by_page_1based"]
     assert 0 in audit["salvaged_pids"]
-    assert audit["defects_by_page_1based"].get(2) == "edition_mismatch"
+    if vn_font:
+        assert audit["defects_by_page_1based"].get(2) == "edition_mismatch"
 
 
 def test_qa_blank_flyleaf_margin_shadow_and_text_rich_blob(tmp_path: Path) -> None:
@@ -928,6 +934,83 @@ def test_leaked_bare_vision_source_flagged_in_repair_and_qa(tmp_path: Path) -> N
     rep = qa_mod.run_qa(str(md_dir), str(manifest), soft_policy="reject")
     assert rep["overall_status"] == "HARD_FAIL"
     assert any(iss["code"] == "MODEL_THOUGHT_LEAK" for iss in rep["pages"]["0"]["hard_issues"])
+
+
+def test_scanner_ocr_no_edition_mismatch_and_mixed_vision_source_alignment(tmp_path: Path) -> None:
+    """Noisy scanner OCR layer does not trigger edition_mismatch; mixed 0/1-based VISION_SOURCE aligns exactly and rejects cross-page pastes."""
+    import hashlib
+    import importlib.util
+    import fitz
+    from lib.page_repair import audit_existing_pages, load_existing_pages
+
+    pdf_path = tmp_path / "scanner_and_mixed.pdf"
+    doc = fitz.open()
+    for p_idx in range(6):
+        pg = doc.new_page(width=595, height=842)
+        if p_idx == 0:
+            for r in range(8):
+                pg.insert_text((72, 90 + r * 24), f"Chuung I Tfr h oa g1 kh6ng c11a pl1lltlt Q.Ty Thion Sub An coman {r}", fontsize=10)
+    doc.save(str(pdf_path))
+    doc.close()
+
+    # 1. Noisy scanner-OCR layer must not flag edition_mismatch on clean Vietnamese markdown
+    with fitz.open(pdf_path) as rdoc:
+        aud = audit_existing_pages(
+            {
+                0: {
+                    "is_gen2": True,
+                    "raw_md": " ".join(f"Chương một tự học tứ hóa phi tinh tử vi đẩu số mục lục dòng {i}" for i in range(10)),
+                    "blocks": [{"type": "text"}],
+                }
+            },
+            rdoc,
+            1,
+        )
+    assert 1 not in aud["defects_by_page_1based"], aud
+
+    # 2. Mixed 0-based (pnum=1 -> 0002.png) + 1-based (pnum=4 -> 0004.png) + corrupted cross-page paste (pnum=6 -> 0002.png)
+    gen1_path = tmp_path / "mixed_gen1.json"
+    gen1_path.write_text(json.dumps({
+        "split_level": [
+            {"page_number": 1, "markdown": "<!-- VISION_SOURCE: /tmp/book/temp_png/0002.png -->\nPage two 0-based"},
+            {"page_number": 4, "markdown": "<!-- VISION_SOURCE: /tmp/book/temp_png/0004.png -->\nPage four 1-based"},
+            {"page_number": 6, "markdown": "<!-- VISION_SOURCE: /tmp/book/temp_png/0002.png -->\nCorrupted cross-page paste"},
+        ],
+        "grounding": {},
+    }), encoding="utf-8")
+    with fitz.open(pdf_path) as rdoc:
+        loaded = load_existing_pages([gen1_path], 6, rdoc)
+    assert 1 in loaded and "Page two 0-based" in loaded[1]["raw_md"]
+    assert 3 in loaded and "Page four 1-based" in loaded[3]["raw_md"]
+    assert 5 not in loaded  # Corrupted cross-page paste skipped so page 6 is flagged missing_page
+
+    # 3. TRANG TRONG on dark_ratio=0.060 graphic page triggers FALSE_BLANK_PAGE
+    spec = importlib.util.spec_from_file_location("qa_sweep_blank_dark", SCRIPTS_DIR / "step2.75_qa_sweep.py")
+    qa_mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(qa_mod)
+
+    md_dir = tmp_path / "md_dark"
+    md_dir.mkdir()
+    png = tmp_path / "p0.png"
+    png.write_bytes(b"fake-dark-png")
+    sha = hashlib.sha256(png.read_bytes()).hexdigest()
+    scaf = tmp_path / "p0.scaffold.json"
+    scaf.write_text(json.dumps({"text_source": "none", "dark_ratio": 0.0603, "lines": [], "tables": [], "visual_blobs": []}), encoding="utf-8")
+    (md_dir / "page_0.md").write_text(
+        f"<!-- VISION_SOURCE: {png.resolve()} sha256={sha} -->\n<!-- TRANG TRỐNG - ĐÃ XÁC MINH -->\n",
+        encoding="utf-8",
+    )
+    manifest = tmp_path / "m_dark.json"
+    manifest.write_text(json.dumps({
+        "mode": "safe_pdf_metadata_only",
+        "pages": [1],
+        "rendered_pages": [{"page_id": 0, "png_path": str(png.resolve()), "png_sha256": sha, "scaffold_path": str(scaf.resolve())}],
+    }), encoding="utf-8")
+    rep = qa_mod.run_qa(str(md_dir), str(manifest), soft_policy="reject")
+    assert rep["overall_status"] == "HARD_FAIL"
+    assert any(iss["code"] == "FALSE_BLANK_PAGE" for iss in rep["pages"]["0"]["hard_issues"])
+
 
 
 

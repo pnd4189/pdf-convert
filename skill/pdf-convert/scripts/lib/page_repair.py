@@ -35,6 +35,14 @@ _VISION_SOURCE_RE = re.compile(
     r"<!--\s*VISION_SOURCE\s*:\s*.*?-->\s*",
     re.IGNORECASE | re.DOTALL,
 )
+_LEGACY_DIGIT_PNG_VS_RE = re.compile(
+    r"<!--\s*VISION_SOURCE\s*:[^>\n]*/0*(\d+)\.png\b",
+    re.IGNORECASE,
+)
+_STRICT_VN_DIACRITIC_RE = re.compile(
+    r"[àáảãạăằắẳẵặâầấẩẫậđèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵ]"
+)
+_ALNUM_WORD_RE = re.compile(r"\b\w{2,}\b", re.UNICODE)
 _QA_WARNING_RE = re.compile(r"<!--\s*QA_WARNING\s*:.*?-->\s*", re.IGNORECASE | re.DOTALL)
 _BLANK_PAGE_RE = re.compile(r"<!--\s*TRANG TRỐNG\s*-\s*ĐÃ XÁC MINH\s*-->")
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
@@ -311,12 +319,22 @@ def load_existing_pages(
                 if not isinstance(sp, dict) or not str(sp.get("page_number", "")).lstrip("-").isdigit():
                     continue
                 raw_pnum = int(sp["page_number"])
-                global_pid = offset_here + (raw_pnum - base)
+                sp_md = str(sp.get("markdown") or "")
+                m_vs = _LEGACY_DIGIT_PNG_VS_RE.search(sp_md)
+                if m_vs:
+                    png_1b = int(m_vs.group(1))
+                    if abs(png_1b - raw_pnum) > 1:
+                        continue
+                    global_pid = offset_here + (png_1b - 1)
+                else:
+                    global_pid = offset_here + (raw_pnum - base)
                 if not (0 <= global_pid < total_source_pages):
+                    continue
+                if global_pid in existing and len(sp_md) <= len(str(existing[global_pid].get("raw_md") or "")):
                     continue
                 existing[global_pid] = {
                     "is_gen2": False,
-                    "raw_md": str(sp.get("markdown") or ""),
+                    "raw_md": sp_md,
                     "blocks": None,
                     "grounding": g_map,
                     "cells_by_chunk": cells_by_chunk,
@@ -337,6 +355,22 @@ def load_existing_pages(
 def _nfc_and_cjk_tokens(text: str) -> list[str]:
     norm = unicodedata.normalize("NFC", text).lower()
     return re.findall(r"[a-zà-ỹ]{2,}", norm) + re.findall(r"[\u4e00-\u9fff]", norm)
+
+
+def _is_clean_vn_pdf_text(text: str) -> tuple[bool, set[str]]:
+    """Return (True, unique_vn_diacritic_words) only for clean native Unicode Vietnamese PDF text."""
+    norm = unicodedata.normalize("NFC", text).lower()
+    raw_words = _ALNUM_WORD_RE.findall(norm)
+    alpha_words = re.findall(r"[a-zà-ỹ]{2,}", norm)
+    if len(raw_words) < 35 or len(alpha_words) < 35:
+        return False, set()
+    mixed_alnum = sum(1 for w in raw_words if any(c.isalpha() for c in w) and any(c.isdigit() for c in w))
+    if (mixed_alnum / len(raw_words)) >= 0.06:
+        return False, set()
+    vn_words = [w for w in alpha_words if _STRICT_VN_DIACRITIC_RE.search(w)]
+    if len(vn_words) < 15 or (len(vn_words) / len(alpha_words)) < 0.28:
+        return False, set()
+    return True, set(vn_words)
 
 
 def _clean_native_pdf_text(raw_text: str) -> tuple[str, int, bool, bool]:
@@ -502,11 +536,15 @@ def audit_existing_pages(
                             _flag(global_pid, "dropped_bottom_text")
                             continue
             if not is_tcvn3 and pdf_native_chars >= 160:
-                ptoks_all = _nfc_and_cjk_tokens(cleaned_pdf_text)
-                if len(ptoks_all) >= 35:
-                    p_unique = set(ptoks_all)
-                    m_unique = set(_nfc_and_cjk_tokens(raw_md))
-                    if (len(p_unique & m_unique) / len(p_unique)) < 0.35:
+                ok_vn, p_vn = _is_clean_vn_pdf_text(cleaned_pdf_text)
+                if ok_vn and len(p_vn) >= 12:
+                    m_norm = unicodedata.normalize("NFC", raw_md).lower()
+                    m_vn = {
+                        w for w in re.findall(r"[a-zà-ỹ]{2,}", m_norm)
+                        if _STRICT_VN_DIACRITIC_RE.search(w)
+                    }
+                    shared = len(p_vn & m_vn)
+                    if (shared / len(p_vn)) < 0.35 and shared < 15:
                         _flag(global_pid, "edition_mismatch")
                         continue
             salvaged_pids.append(global_pid)
