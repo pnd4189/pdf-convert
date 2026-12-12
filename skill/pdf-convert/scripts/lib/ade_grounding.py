@@ -140,7 +140,11 @@ _HTML_COMMENT_STRIP_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 _ONTOLOGY_STRIP_RE = re.compile(r"<::[\s\S]*?::>")
 _LEGACY_UNCLOSED_ONTOLOGY_STRIP_RE = re.compile(r"<::[\s\S]*?::(?!>)")
 _FIGURE_TAG_STRIP_RE = re.compile(r"<figure\b[^>]*>[\s\S]*?</figure>", re.IGNORECASE)
-_HTML_TAG_STRIP_RE = re.compile(r"</?[a-zA-Z!][^>]*>")
+_HTML_TAG_STRIP_RE = re.compile(
+    r"</?[a-zA-Z][a-zA-Z0-9-]*(?:\s+[a-zA-Z_:][a-zA-Z0-9_.:-]*(?:\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s\"'=<>`]+))?)*\s*/?>"
+    r"|<!DOCTYPE\b[^>]*>",
+    re.IGNORECASE,
+)
 _MD_NOISE_STRIP_RE = re.compile(r"[#*_`~>|—–\-\s]+")
 
 

@@ -753,6 +753,15 @@ def test_zero_omission_qa_hard_gates_empty_false_blank_thought_leak_truncation_a
     assert is_ctrl is True and is_tcvn is False
     assert ade_grounding.extract_visible_body_chars("TTTTTTTTTTTTTTTTTTTTT\nNội dung thật") == len("Nộidungthật")
 
+    # 10. Real HTML/ADE tags are stripped while literal angle-bracket prose (e.g. `<chú: ...>`) is preserved
+    html_sample = (
+        "<!DOCTYPE html><a id='0-1' box='[0,0,1,1]'></a>"
+        "<table id=\"t1\"><tr><td colspan='2'>Ô</td></tr></table><br/>"
+    )
+    assert ade_grounding.extract_visible_body_chars(html_sample) == 1
+    prose_sample = '<chú: Dĩ phúc đức tam mới là "Nhân quả" cung vị> <đào hoa tinh> <note: see page 5>'
+    assert ade_grounding.extract_visible_body_chars(prose_sample) > 50
+
 
 
 
