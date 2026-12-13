@@ -1190,6 +1190,53 @@ def test_agy_pdf_workflow_runs_without_dunder_file(tmp_path: Path) -> None:
     assert replies == []
 
 
+def test_agy_batch_cli_silences_mupdf_stdout_noise(tmp_path: Path, capsys) -> None:
+    """agy_batch_cli.main must disable C-level MuPDF error/warning stdout printing so JSON stays parseable."""
+    import fitz
+
+    fitz.TOOLS.mupdf_display_errors(True)
+    fitz.TOOLS.mupdf_display_warnings(True)
+    pdf_path = tmp_path / "clean_ocg.pdf"
+    doc = fitz.open()
+    page = doc.new_page(width=595, height=842)
+    for row in range(6):
+        page.insert_text((72, 90 + row * 28), f"Dong noi dung day du thu {row + 1} cua sach Phong Thuy.", fontsize=11)
+    doc.save(str(pdf_path))
+    doc.close()
+
+    md_text = "\n".join(f"Dong noi dung day du thu {row + 1} cua sach Phong Thuy." for row in range(6)) + "\n"
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    json_path = out_dir / "clean_ocg.json"
+    json_path.write_text(
+        json.dumps(
+            {
+                "metadata": {"source": "clean_ocg.pdf", "total_pages": 1, "schema_version": "ade_landing_ai_v1"},
+                "split_level": [{"page_number": 1, "markdown": f"<a id='1-1'></a>\n{md_text}"}],
+                "chunk_level": [],
+                "grounding": {"1-1": {"page": 1, "type": "chunkText", "box": {"left": 0.1, "top": 0.1, "right": 0.9, "bottom": 0.4}}},
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    json_path.with_suffix(".md").write_text(md_text, encoding="utf-8")
+
+    rc = cli.main([
+        "repair",
+        "--file", str(pdf_path),
+        "--existing-json", str(json_path),
+        "--state-root", str(tmp_path / "st"),
+        "--dry-run",
+    ])
+    assert rc == 0
+    assert fitz.TOOLS.mupdf_display_errors() is False
+    assert fitz.TOOLS.mupdf_display_warnings() is False
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["already_healthy"] is True
+    assert payload["defective_pages_count"] == 0
+
+
 
 
 

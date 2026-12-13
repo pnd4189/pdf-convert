@@ -1874,7 +1874,25 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _silence_mupdf_stdout() -> None:
+    """Prevent C-level MuPDF format warnings/errors from polluting JSON stdout."""
+    try:
+        import fitz  # type: ignore[import-not-found]
+        tools = getattr(fitz, "TOOLS", None)
+        if tools is not None:
+            if hasattr(tools, "mupdf_display_errors"):
+                tools.mupdf_display_errors(False)
+            if hasattr(tools, "mupdf_display_warnings"):
+                tools.mupdf_display_warnings(False)
+    except Exception:
+        pass
+
+
+_silence_mupdf_stdout()
+
+
 def main(argv: list[str] | None = None) -> int:
+    _silence_mupdf_stdout()
     args = build_parser().parse_args(argv)
     if args.command == "plan":
         return cmd_plan(args)
