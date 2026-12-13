@@ -320,14 +320,14 @@ def _analyze_scaffold_coverage(scaf_data: dict | None) -> dict:
     for tbl in scaf_data.get("tables") or []:
         if not isinstance(tbl, dict):
             continue
-        if tbl.get("has_diagonal_overlay"):
-            stats["has_diagonal_overlay"] = True
         grid_type = str(tbl.get("grid_type") or "ruled")
         rows = int(tbl.get("rows") or max(0, len(tbl.get("row_edges") or []) - 1))
         cols = int(tbl.get("cols") or max(0, len(tbl.get("col_edges") or []) - 1))
         cells = tbl.get("cells") or []
         if grid_type == "ruled" and rows >= 2 and cols >= 2 and len(cells) >= 6:
             stats["ruled_multi_cell_tables"] += 1
+            if tbl.get("has_diagonal_overlay"):
+                stats["has_diagonal_overlay"] = True
 
     scaf_w = float(scaf_data.get("width") or 0.0)
     scaf_h = float(scaf_data.get("height") or 0.0)

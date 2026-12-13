@@ -762,6 +762,104 @@ def test_zero_omission_qa_hard_gates_empty_false_blank_thought_leak_truncation_a
     prose_sample = '<chú: Dĩ phúc đức tam mới là "Nhân quả" cung vị> <đào hoa tinh> <note: see page 5>'
     assert ade_grounding.extract_visible_body_chars(prose_sample) > 50
 
+    # 11. Cached degenerate 2-cell/3-cell camera-margin pseudo-table with has_diagonal_overlay=True
+    # must NOT falsely require a figure on plain-text prose, while a genuine 13-cell ruled grid
+    # with diagonal overlay still requires `<:: ... : figure ::>`.
+    scaf_fake_tbl = tmp_path / "fake_camera_tbl.scaffold.json"
+    cv_grounding.write_scaffold_json(
+        {
+            "page_id": 0,
+            "text_source": "ink_projection_fallback",
+            "lines": [],
+            "tables": [
+                {
+                    "table_index": 0,
+                    "grid_type": "ruled",
+                    "box": [0.029, 0.281, 0.970, 0.946],
+                    "rows": 2,
+                    "cols": 1,
+                    "row_edges": [0.281, 0.910, 0.946],
+                    "col_edges": [0.029, 0.970],
+                    "has_diagonal_overlay": True,
+                    "cells": [
+                        {"row": 0, "col": 0, "rowspan": 1, "colspan": 1, "box": [0.029, 0.281, 0.970, 0.910]},
+                        {"row": 1, "col": 0, "rowspan": 1, "colspan": 1, "box": [0.029, 0.910, 0.970, 0.946]},
+                    ],
+                },
+                {
+                    "table_index": 1,
+                    "grid_type": "ruled",
+                    "box": [0.004, 0.624, 0.975, 0.985],
+                    "rows": 2,
+                    "cols": 2,
+                    "row_edges": [0.624, 0.940, 0.985],
+                    "col_edges": [0.004, 0.500, 0.975],
+                    "has_diagonal_overlay": True,
+                    "cells": [
+                        {"row": 0, "col": 0, "rowspan": 1, "colspan": 2, "box": [0.004, 0.624, 0.975, 0.940]},
+                        {"row": 1, "col": 0, "rowspan": 1, "colspan": 1, "box": [0.004, 0.940, 0.500, 0.985]},
+                        {"row": 1, "col": 1, "rowspan": 1, "colspan": 1, "box": [0.500, 0.940, 0.975, 0.985]},
+                    ],
+                },
+            ],
+            "visual_blobs": [],
+            "blocks": [],
+        },
+        scaf_fake_tbl,
+    )
+    rep_fake = _run_case(
+        "<a id='0-0' box='[0.08, 0.08, 0.90, 0.85]'></a>\n"
+        "Trang văn bản thuần túy chụp sách trên nền bàn tối, hoàn toàn không có bảng biểu hay sơ đồ.\n",
+        scaf_fake_tbl,
+    )
+    assert rep_fake["overall_status"] == "PASS"
+
+    png_diag = _draw_tuvi_grid(tmp_path / "grid_diag_qa.png", open_outer=False, diagonal=True)
+    scaf_diag = tmp_path / "grid_diag.scaffold.json"
+    cv_grounding.write_scaffold_json(
+        cv_grounding.analyze_page_image(png_diag, page_id=0, use_ocr=False),
+        scaf_diag,
+    )
+    rep_diag_missing_fig = _run_case(
+        "<a id='0-0' box='[0.10, 0.12, 0.90, 0.72]'></a>\n"
+        "<table id='0-t0'><tr><td id='0-1'>Tý</td><td id='0-2'>Sửu</td></tr></table>\n",
+        scaf_diag,
+    )
+    assert rep_diag_missing_fig["overall_status"] == "SOFT_REJECT"
+    assert any("đường chéo/mũi tên" in iss["detail"] for iss in rep_diag_missing_fig["pages"]["0"]["soft_issues"])
+
+
+def test_camera_margin_fake_table_rejected_and_prose_lines_preserved(tmp_path: Path):
+    """Camera-photographed prose pages with dark desk margins and a footer rule must not become fake ruled tables."""
+    h, w = 1200, 900
+    img = np.full((h, w, 3), 248, dtype=np.uint8)
+    # Dark outer desk margins on left, right, and bottom (thin vertical edges + bottom desk strip)
+    img[:, :9] = 25
+    img[:, w - 9:] = 25
+    img[h - 30:, :] = 25
+    # Thin horizontal footer rule spanning page width
+    cv2.line(img, (8, 1110), (w - 8, 1110), (30, 30, 30), 3)
+    # Slanted crease / shadow strokes near outer border
+    cv2.line(img, (35, 360), (260, 560), (60, 60, 60), 2)
+    cv2.line(img, (640, 420), (860, 650), (60, 60, 60), 2)
+    # Normal prose lines inside the page
+    for idx in range(8):
+        cv2.putText(
+            img,
+            f"Paragraph line {idx + 1}: plain prose page on a dark photographed desk.",
+            (70, 140 + idx * 95),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.68,
+            (25, 25, 25),
+            2,
+            cv2.LINE_AA,
+        )
+    path = tmp_path / "camera_prose_footer.png"
+    cv2.imwrite(str(path), img)
+    scaf = cv_grounding.analyze_page_image(path, page_id=0, use_ocr=False)
+    assert scaf["tables"] == []
+    assert len(scaf["lines"]) >= 6
+
 
 
 

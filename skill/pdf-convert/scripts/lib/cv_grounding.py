@@ -462,6 +462,32 @@ def _detect_ruled_tables(
                 })
         cells.sort(key=lambda item: (item["row"], item["col"]))
 
+        table_box = _round_box([
+            (tx + xs[0]) / width,
+            (ty + ys[0]) / height,
+            (tx + xs[-1]) / width,
+            (ty + ys[-1]) / height,
+        ])
+        bx0, by0, bx1, by1 = table_box
+        bw_span = bx1 - bx0
+        bh_span = by1 - by0
+        box_area = bw_span * bh_span
+        touches_outer_margin = (
+            bx0 <= 0.035 or by0 <= 0.035 or bx1 >= 0.965 or by1 >= 0.965
+        )
+        if len(cells) <= 1:
+            continue
+        if (n_rows == 1 or n_cols == 1) and len(cells) <= 3 and (
+            box_area >= 0.25
+            or (bx0 <= 0.035 and bx1 >= 0.95)
+            or (by0 <= 0.035 and by1 >= 0.95)
+        ):
+            continue
+        if len(cells) <= 3 and bw_span >= 0.90 and bh_span >= 0.35 and touches_outer_margin:
+            continue
+        if len(cells) <= 4 and box_area >= 0.72 and (bx0 <= 0.035 or by0 <= 0.035):
+            continue
+
         # Detect non-orthogonal lines/arrows, interior arrows crossing walls, AND colored overlays.
         # Mask out detected morphological grid strokes (handles slight scan skew without false hits).
         sub_grid = cv2.bitwise_or(h_dil[ty:ty + th, tx:tx + tw], v_dil[ty:ty + th, tx:tx + tw])
@@ -506,17 +532,15 @@ def _detect_ruled_tables(
             maxLineGap=22,
         )
         chrom_line_count = len(chrom_lines) if chrom_lines is not None else 0
-        has_overlay = diag_count >= 2 or arrow_cross_count >= 1 or chrom_line_count >= 2
+        is_multi_cell_grid = n_rows >= 2 and n_cols >= 2 and len(cells) >= 6
+        has_overlay = is_multi_cell_grid and (
+            diag_count >= 2 or arrow_cross_count >= 1 or chrom_line_count >= 2
+        )
 
         tables.append({
             "table_index": len(tables),
             "grid_type": "ruled",
-            "box": _round_box([
-                (tx + xs[0]) / width,
-                (ty + ys[0]) / height,
-                (tx + xs[-1]) / width,
-                (ty + ys[-1]) / height,
-            ]),
+            "box": table_box,
             "rows": n_rows,
             "cols": n_cols,
             "row_edges": [round((ty + y) / height, 5) for y in ys],
