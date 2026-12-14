@@ -360,11 +360,11 @@ def _detect_ruled_tables(
         h_proj = np.sum(sub_h > 0, axis=1)
         v_proj = np.sum(sub_v > 0, axis=0)
         h_ys_raw = [int(y) for y in np.where(h_proj > tw * 0.12)[0]]
-        v_xs_raw = [int(x) for x in np.where(v_proj > th * 0.14)[0]]
+        v_xs_raw = [int(x) for x in np.where(v_proj > th * 0.12)[0]]
         ys = _cluster_1d(h_ys_raw, tol=double_rule_tol)
         xs_cand = _cluster_1d(v_xs_raw, tol=double_rule_tol)
         # Filter out floating interior vertical arrows (e.g. H.41/H.42 on tap1_p82)
-        # that neither touch the top/bottom table border nor span >= 40% of table height.
+        # that neither touch the top/bottom table border nor span >= 40-50% of table height.
         xs: list[int] = []
         for vx in xs_cand:
             strip_c = sub_v[:, max(0, vx - double_rule_tol):min(tw, vx + double_rule_tol + 1)]
@@ -372,9 +372,10 @@ def _detect_ruled_tables(
             if ys_act.size == 0:
                 continue
             cov_v = ys_act.size / float(th)
+            span_v = (int(ys_act[-1]) - int(ys_act[0])) / float(th)
             touches_top = int(ys_act[0]) <= max(double_rule_tol * 2, int(th * 0.10))
             touches_bot = int(ys_act[-1]) >= th - max(double_rule_tol * 2, int(th * 0.10))
-            if touches_top or touches_bot or cov_v >= 0.40:
+            if touches_top or touches_bot or cov_v >= 0.35 or (cov_v >= 0.22 and span_v >= 0.50):
                 xs.append(vx)
 
         # Close open outer frames (e.g., borderless-outside academic or Tử Vi charts)
@@ -515,12 +516,17 @@ def _detect_ruled_tables(
             [int(x) for x in v_raw_cols if all(abs(int(x) - gx) > x_margin for gx in xs)],
             tol=12,
         )
+        edge_tol_y = max(double_rule_tol * 2, int(th * 0.10))
         for ax in interior_v_xs:
             col_strip = sub_v[:, max(0, ax - 6):min(tw, ax + 7)]
             ys_active = np.where(np.any(col_strip > 0, axis=1))[0]
             if ys_active.size:
                 y_lo, y_hi = int(ys_active[0]), int(ys_active[-1])
-                if any(y_lo + 12 < gy < y_hi - 12 for gy in ys[1:-1]):
+                cov_a = ys_active.size / float(th)
+                span_a = (y_hi - y_lo) / float(th)
+                touches_edge = (y_lo <= edge_tol_y) or (y_hi >= th - edge_tol_y)
+                crossed_rows = sum(1 for gy in ys[1:-1] if y_lo + 12 < gy < y_hi - 12)
+                if not touches_edge and cov_a < 0.35 and span_a < 0.45 and 1 <= crossed_rows <= 2:
                     arrow_cross_count += 1
 
         # Also check chromatic (high-saturation colored) arrows/connectors inside the table (bacphai_p50).

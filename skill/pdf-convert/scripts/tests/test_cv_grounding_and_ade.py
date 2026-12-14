@@ -861,6 +861,40 @@ def test_camera_margin_fake_table_rejected_and_prose_lines_preserved(tmp_path: P
     assert len(scaf["lines"]) >= 6
 
 
+def test_photocopied_subheader_faint_column_rule_not_flagged_as_arrow_while_floating_arrow_detected(tmp_path: Path):
+    """Broken/faded sub-header table column rules must not trigger arrow_cross_count, while genuine floating arrows still do."""
+    # Case A: 10-row almanac table with a merged top super-header and a faded/broken interior column divider
+    h, w = 2200, 1600
+    img = np.full((h, w, 3), 255, dtype=np.uint8)
+    top, bot, left, right = 200, 2000, 160, 1440
+    row_ys = [int(top + (bot - top) * i / 10) for i in range(11)]
+    for y in row_ys:
+        cv2.line(img, (left, y), (right, y), (20, 20, 20), 3)
+    for x in (left, 460, 1080, right):
+        cv2.line(img, (x, top), (x, bot), (20, 20, 20), 3)
+    # Faded/broken sub-column divider at x=770 starting below merged super-header (rows 2..8, dashed gaps -> cov ~0.32, span ~0.62)
+    for seg_r in (2, 4, 6, 7):
+        cv2.line(img, (770, row_ys[seg_r] + 10), (770, row_ys[seg_r + 1] - 10), (25, 25, 25), 2)
+    almanac_path = tmp_path / "almanac_faint_col.png"
+    cv2.imwrite(str(almanac_path), img)
+    scaf = cv_grounding.analyze_page_image(almanac_path, page_id=0, use_ocr=False)
+    ruled = [t for t in scaf["tables"] if t.get("grid_type") == "ruled"]
+    assert len(ruled) == 1
+    assert ruled[0]["arrow_cross_count"] == 0
+    assert ruled[0]["has_diagonal_overlay"] is False
+
+    # Case B: 4x4 Tử Vi 13-cell chart with a short floating vertical arrow crossing 1 interior divider (H.41/H.42 style)
+    tuvi_path = _draw_tuvi_grid(tmp_path / "tuvi_floating_arrow.png", open_outer=False, diagonal=False)
+    tv_img = cv2.imread(str(tuvi_path))
+    cv2.line(tv_img, (190, 240), (190, 430), (0, 0, 0), 3)
+    cv2.imwrite(str(tuvi_path), tv_img)
+    scaf_tv = cv_grounding.analyze_page_image(tuvi_path, page_id=0, use_ocr=False)
+    assert len(scaf_tv["tables"]) == 1
+    assert len(scaf_tv["tables"][0]["cells"]) == 13
+    assert scaf_tv["tables"][0]["arrow_cross_count"] == 1
+    assert scaf_tv["tables"][0]["has_diagonal_overlay"] is True
+
+
 
 
 
