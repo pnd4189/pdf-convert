@@ -1237,6 +1237,100 @@ def test_agy_batch_cli_silences_mupdf_stdout_noise(tmp_path: Path, capsys) -> No
     assert payload["defective_pages_count"] == 0
 
 
+def test_page_repair_accepts_giant_display_title_scan_but_flags_real_truncation(tmp_path: Path) -> None:
+    """Grounded giant-display title scans must salvage, while real or fake-box truncated scans stay flagged."""
+    import fitz
+    from lib.page_repair import _page_ink_stats, audit_existing_pages
+
+    def _add_raster_page(dst_doc: fitz.Document, draw_fn) -> None:
+        tmp_doc = fitz.open()
+        tmp_page = tmp_doc.new_page(width=595, height=842)
+        draw_fn(tmp_page)
+        pix = tmp_page.get_pixmap(matrix=fitz.Matrix(2.0, 2.0), colorspace=fitz.csGRAY, alpha=False)
+        dst_page = dst_doc.new_page(width=595, height=842)
+        dst_page.insert_image(dst_page.rect, pixmap=pix)
+        tmp_doc.close()
+
+    def _draw_dense_prose(page: fitz.Page) -> None:
+        line = "Phong thuy Huyen Khong Phi Tinh nghien cuu van khi duong trach va son huong theo cuu cung bat quai."
+        for i in range(34):
+            y = 75 + i * 21
+            page.insert_text((60, y), f"{i + 1:02d}. {line}", fontsize=10.5)
+
+    def _draw_giant_title_page(page: fitz.Page) -> None:
+        # Heavy giant display heading (~80pt bold black block simulating cover/title typography)
+        page.draw_rect(fitz.Rect(70, 175, 520, 245), color=(0, 0, 0), fill=(0, 0, 0))
+        lines = [
+            (285, "HUYEN KHONG PHI TINH", 18),
+            (325, "Nghien cuu van khi nha o", 13),
+            (365, "Tac gia: Elizabeth Moran", 12),
+            (405, "Dong tac gia: Joseph Yu", 12),
+            (445, "Dong tac gia: Val Biktashev", 12),
+            (515, "Nguoi dich: Nguyen Minh Thu", 12),
+            (555, "Hieu dinh: Tran Van Nam", 12),
+            (615, "NHA XUAT BAN LAO DONG - XA HOI", 13),
+            (660, "Ha Noi - Nam 2010", 12),
+            (725, "Phong thuy la gi? 3", 11),
+        ]
+        for y, txt, fs in lines:
+            page.insert_text((90, y), txt, fontsize=fs)
+
+    pdf_path = tmp_path / "display_title_and_trunc.pdf"
+    doc = fitz.open()
+    for _ in range(6):
+        _add_raster_page(doc, _draw_dense_prose)
+    _add_raster_page(doc, _draw_giant_title_page)  # pid 6 (1-based page 7): display title
+    _add_raster_page(doc, _draw_dense_prose)       # pid 7 (1-based page 8): genuinely truncated
+    _add_raster_page(doc, _draw_dense_prose)       # pid 8 (1-based page 9): truncated + fake inflated box
+    doc.save(str(pdf_path))
+    doc.close()
+
+    dense_line = "Phong thuy Huyen Khong Phi Tinh nghien cuu van khi duong trach va son huong theo cuu cung bat quai."
+    dense_md = "\n".join(f"{i + 1:02d}. {dense_line}" for i in range(34)) + "\n"
+    title_blocks = [
+        {"type": "text", "box": [0.11, 0.20, 0.88, 0.30], "text": "# Phong thuy"},
+        {"type": "text", "box": [0.14, 0.31, 0.85, 0.35], "text": "## HUYEN KHONG PHI TINH"},
+        {"type": "text", "box": [0.14, 0.36, 0.85, 0.40], "text": "Nghien cuu van khi nha o"},
+        {"type": "text", "box": [0.14, 0.41, 0.85, 0.55], "text": "Tac gia: Elizabeth Moran\nDong tac gia: Joseph Yu\nDong tac gia: Val Biktashev"},
+        {"type": "text", "box": [0.14, 0.58, 0.85, 0.68], "text": "Nguoi dich: Nguyen Minh Thu\nHieu dinh: Tran Van Nam"},
+        {"type": "text", "box": [0.14, 0.70, 0.88, 0.80], "text": "NHA XUAT BAN LAO DONG - XA HOI\nHa Noi - Nam 2010"},
+        {"type": "marginalia", "box": [0.14, 0.84, 0.60, 0.88], "text": "Phong thuy la gi? 3"},
+    ]
+    title_md = "\n\n".join(b["text"] for b in title_blocks) + "\n"
+    trunc_md = "\n".join(f"{i + 1:02d}. {dense_line}" for i in range(2)) + "\n"
+
+    existing: dict[int, dict] = {}
+    for pid in range(6):
+        existing[pid] = {
+            "is_gen2": True,
+            "raw_md": dense_md,
+            "blocks": [{"type": "text", "box": [0.09, 0.08, 0.92, 0.92], "text": dense_md}],
+        }
+    existing[6] = {"is_gen2": True, "raw_md": title_md, "blocks": title_blocks}
+    existing[7] = {
+        "is_gen2": True,
+        "raw_md": trunc_md,
+        "blocks": [{"type": "text", "box": [0.09, 0.08, 0.92, 0.16], "text": trunc_md}],
+    }
+    existing[8] = {
+        "is_gen2": True,
+        "raw_md": trunc_md,
+        "blocks": [{"type": "text", "box": [0.08, 0.08, 0.92, 0.92], "text": trunc_md}],
+    }
+
+    with fitz.open(pdf_path) as check_doc:
+        # Confirm pid 6 actually hits the high-ink / low-chars-per-ink display-title geometry
+        title_ink, title_bands = _page_ink_stats(check_doc.load_page(6))
+        assert title_ink >= 0.040 and title_bands >= 10, (title_ink, title_bands)
+        audit = audit_existing_pages(existing, check_doc, 9)
+
+    assert 7 not in audit["defects_by_page_1based"], audit
+    assert 6 in audit["salvaged_pids"], audit
+    assert audit["defects_by_page_1based"].get(8) == "truncated_scan", audit
+    assert audit["defects_by_page_1based"].get(9) == "truncated_scan", audit
+
+
+
 
 
 

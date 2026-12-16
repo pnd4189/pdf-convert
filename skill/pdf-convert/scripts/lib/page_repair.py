@@ -417,7 +417,80 @@ def _clean_native_pdf_text(raw_text: str) -> tuple[str, int, bool, bool]:
     return joined, len(re.sub(r"\s+", "", joined)), False, is_tcvn
 
 
-def _page_ink_stats(pdf_page: Any, *, x_margin: float = 0.08, y_margin: float = 0.08) -> tuple[float, int]:
+def _extract_grounded_coverage_boxes(rec: dict[str, Any]) -> list[list[float]]:
+    """Return validated normalized boxes `[x0, y0, x1, y1]` for grounded blocks, rejecting inflated fake boxes."""
+    if not isinstance(rec, dict):
+        return []
+    visual_types = {
+        "figure",
+        "table",
+        "logo",
+        "attestation",
+        "scan_code",
+        "card",
+        "diagram",
+        "chunkfigure",
+        "chunktable",
+        "chunklogo",
+        "chunkattestation",
+        "chunkscancode",
+    }
+    boxes: list[list[float]] = []
+
+    def _accept(box: list[float] | None, is_visual: bool, text: str) -> None:
+        if box is None:
+            return
+        if is_visual:
+            boxes.append(box)
+            return
+        bchars = extract_visible_body_chars(text)
+        if bchars < 1:
+            return
+        max_h = max(0.18, min(0.85, 0.035 * max(1.0, bchars / 8.0)))
+        if (box[3] - box[1]) <= max_h:
+            boxes.append(box)
+
+    if rec.get("is_gen2"):
+        for blk in rec.get("blocks") or []:
+            if not isinstance(blk, dict):
+                continue
+            box = _valid_box_from_entry(blk)
+            btype = str(blk.get("type") or "text").lower()
+            _accept(box, btype in visual_types, str(blk.get("text") or ""))
+        return boxes
+
+    raw_md = str(rec.get("raw_md") or "")
+    g_map = rec.get("grounding")
+    if not isinstance(g_map, dict):
+        g_map = {}
+    matches = list(_ANCHOR_RE.finditer(raw_md))
+    for idx, m in enumerate(matches):
+        aid = m.group(1)
+        inline_box = m.group(2)
+        end_pos = matches[idx + 1].start() if idx + 1 < len(matches) else len(raw_md)
+        chunk_text = raw_md[m.end():end_pos]
+        g_entry = g_map.get(aid)
+        box = _valid_box_from_entry(g_entry if isinstance(g_entry, dict) else None)
+        if box is None and inline_box:
+            parsed = parse_normalized_box(inline_box)
+            box = round_box(parsed) if parsed is not None else None
+        g_type = str((g_entry or {}).get("type") or "").lower() if isinstance(g_entry, dict) else ""
+        is_visual = (
+            g_type in visual_types
+            or bool(_TABLE_HTML_RE.search(chunk_text))
+            or bool(iter_ontology_blocks(chunk_text))
+        )
+        _accept(box, is_visual, chunk_text)
+    return boxes
+
+
+def _page_ink_stats(
+    pdf_page: Any,
+    *,
+    x_margin: float = 0.08,
+    y_margin: float = 0.08,
+    mask_boxes: list[list[float]] | None = None,
+) -> tuple[float, int]:
     """Fast 36-DPI inner-margin background-adaptive ink density + horizontal text-line band count."""
     import fitz
 
@@ -430,6 +503,18 @@ def _page_ink_stats(pdf_page: Any, *, x_margin: float = 0.08, y_margin: float = 
         x1 = max(x0 + 1, int(w * (1.0 - x_margin)))
         y0 = int(h * y_margin)
         y1 = max(y0 + 1, int(h * (1.0 - y_margin)))
+        pad_x, pad_y = 0.025, 0.022
+        masked_rects: list[tuple[int, int, int, int]] = []
+        if mask_boxes:
+            for box in mask_boxes:
+                if not (isinstance(box, (list, tuple)) and len(box) == 4):
+                    continue
+                mx0 = max(x0, int(w * max(0.0, float(box[0]) - pad_x)))
+                mx1 = min(x1, int(w * min(1.0, float(box[2]) + pad_x)) + 1)
+                my0 = max(y0, int(h * max(0.0, float(box[1]) - pad_y)))
+                my1 = min(y1, int(h * min(1.0, float(box[3]) + pad_y)) + 1)
+                if mx0 < mx1 and my0 < my1:
+                    masked_rects.append((mx0, my0, mx1, my1))
         samples = pix.samples
         try:
             import numpy as np
@@ -448,6 +533,10 @@ def _page_ink_stats(pdf_page: Any, *, x_margin: float = 0.08, y_margin: float = 
                 inner = ((bw_local > 0) | (sub < max(40.0, cutoff - 25.0))) & (sub < cutoff)
             except ImportError:
                 inner = sub < cutoff
+            if masked_rects:
+                inner = inner.copy()
+                for mx0, my0, mx1, my1 in masked_rects:
+                    inner[my0 - y0 : my1 - y0, mx0 - x0 : mx1 - x0] = False
             dark_ratio = float(inner.mean())
             row_dark = inner.mean(axis=1) > 0.015
             bands = int(np.sum(row_dark & ~np.concatenate(([False], row_dark[:-1]))))
@@ -467,8 +556,11 @@ def _page_ink_stats(pdf_page: Any, *, x_margin: float = 0.08, y_margin: float = 
             thresh = max(1, int(row_w * 0.015))
             for yy in range(y0, y1):
                 row_off = yy * w
+                row_masks = [(mx0, mx1) for mx0, my0, mx1, my1 in masked_rects if my0 <= yy < my1]
                 row_dark_px = 0
                 for xx in range(x0, x1):
+                    if row_masks and any(mx0 <= xx < mx1 for mx0, mx1 in row_masks):
+                        continue
                     if mv[row_off + xx] < cutoff_py:
                         row_dark_px += 1
                 dark += row_dark_px
@@ -627,6 +719,12 @@ def audit_existing_pages(
                 and dark_ink >= 0.040
                 and (vis_chars / dark_ink) < 0.36 * med_chars_per_ink
             ):
+                cov_boxes = _extract_grounded_coverage_boxes(existing_by_pid.get(global_pid) or {})
+                if cov_boxes:
+                    uncov_ink, uncov_bands = _page_ink_stats(pdf_page, mask_boxes=cov_boxes)
+                    if uncov_ink < 0.010 and uncov_bands <= 2:
+                        salvaged_pids.append(global_pid)
+                        continue
                 _flag(global_pid, "truncated_scan")
                 continue
         salvaged_pids.append(global_pid)
