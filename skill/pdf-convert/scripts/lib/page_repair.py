@@ -577,6 +577,33 @@ def _page_ink_stats(
         del pix
 
 
+def _is_faint_watermark_core(pdf_page: Any, *, strong_cutoff: int = 155, max_ratio: float = 0.002) -> bool:
+    """Return True when the inner body region (`x=0.08..0.92, y=0.12..0.88`) has no real dark foreground ink."""
+    import fitz
+
+    pix = pdf_page.get_pixmap(matrix=fitz.Matrix(0.5, 0.5), colorspace=fitz.csGRAY, alpha=False)
+    try:
+        w, h = int(pix.width), int(pix.height)
+        if w < 10 or h < 10:
+            return True
+        x0, x1 = int(w * 0.08), max(int(w * 0.08) + 1, int(w * 0.92))
+        y0, y1 = int(h * 0.12), max(int(h * 0.12) + 1, int(h * 0.88))
+        samples = pix.samples
+        try:
+            import numpy as np
+
+            arr = np.frombuffer(samples, dtype=np.uint8).reshape((h, w))
+            core = arr[y0:y1, x0:x1]
+            return float((core < strong_cutoff).mean()) < max_ratio
+        except ImportError:
+            mv = memoryview(samples)
+            total = max(1, (y1 - y0) * (x1 - x0))
+            strong = sum(1 for yy in range(y0, y1) for xx in range(x0, x1) if mv[yy * w + xx] < strong_cutoff)
+            return (strong / total) < max_ratio
+    finally:
+        del pix
+
+
 def audit_existing_pages(
     existing_by_pid: dict[int, dict[str, Any]],
     pdf_doc: Any,
@@ -680,11 +707,13 @@ def audit_existing_pages(
         # Scanned / corrupt-font / blank page path (pure pixel geometry, zero external OCR)
         raw_pdf_non_ws = len(re.sub(r"\s+", "", raw_pdf_text))
         raw_md_chars = extract_visible_body_chars(raw_md)
+        stripped_wm_chars = max(0, raw_pdf_non_ws - pdf_native_chars)
         is_wm_only_marginalia = (
             not is_ctrl_mojibake
-            and raw_pdf_non_ws >= 10
-            and pdf_native_chars == 0
-            and raw_md_chars >= 10
+            and (
+                (raw_pdf_non_ws >= 10 and pdf_native_chars == 0 and raw_md_chars >= 10)
+                or (stripped_wm_chars >= 20 and pdf_native_chars <= 25)
+            )
         )
         if visible_body_chars >= 120 and not has_figure_ontology and not has_html_table:
             if len(scan_densities) < 35 and (global_pid % scan_step == 0):
@@ -702,6 +731,15 @@ def audit_existing_pages(
     for global_pid, vis_chars, has_non_margin_ont, _has_fig, has_tbl, is_wm_only in scan_candidates:
         pdf_page = pdf_doc.load_page(global_pid)
         dark_ink, ink_bands = _page_ink_stats(pdf_page)
+        if (
+            is_wm_only
+            and vis_chars <= 25
+            and dark_ink < 0.045
+            and ink_bands <= 8
+            and _is_faint_watermark_core(pdf_page)
+        ):
+            salvaged_pids.append(global_pid)
+            continue
         if vis_chars == 0 and not has_non_margin_ont:
             if is_wm_only and dark_ink < 0.045 and ink_bands <= 8:
                 salvaged_pids.append(global_pid)

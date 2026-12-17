@@ -1357,6 +1357,127 @@ def test_page_repair_accepts_giant_display_title_scan_but_flags_real_truncation(
     assert audit["defects_by_page_1based"].get(11) == "truncated_scan", audit
 
 
+def test_watermark_only_separator_page_passes_qa_and_page_repair(tmp_path: Path) -> None:
+    """Watermark-only digital separator pages with running footers must pass QA and page_repair while dark omitted diagrams still fail."""
+    import hashlib
+    import importlib.util
+    import fitz
+    from lib.cv_grounding import analyze_page_image, write_scaffold_json
+    from lib.page_repair import audit_existing_pages
+
+    qa_spec = importlib.util.spec_from_file_location("qa_sweep_wm_test", SCRIPTS_DIR / "step2.75_qa_sweep.py")
+    qa_mod = importlib.util.module_from_spec(qa_spec)
+    qa_spec.loader.exec_module(qa_mod)
+
+    pdf_path = tmp_path / "wm_separator.pdf"
+    doc = fitz.open()
+    # Page 0: watermark banner + faint light-gray background seal + running footer (zero body content)
+    p0 = doc.new_page(width=420, height=595)
+    p0.insert_htmlbox(
+        fitz.Rect(30, 28, 390, 56),
+        "<div style='font-size:10px;'>Tài liệu miễn phí cung cấp cho cộng đồng không bán dưới mọi hình thức</div>",
+    )
+    # Faint light-gray background watermark strokes (~192/255 gray, dark_ink ~0.035 < 0.045, zero ink < 155)
+    for row_y in range(170, 400, 34):
+        p0.draw_rect(fitz.Rect(95, row_y, 325, row_y + 4), color=(0.75, 0.75, 0.75), fill=(0.75, 0.75, 0.75))
+    p0.insert_htmlbox(fitz.Rect(30, 540, 140, 565), "<div style='font-size:10px;'>Khosachquy.com</div>")
+    p0.insert_htmlbox(fitz.Rect(195, 540, 225, 565), "<div style='font-size:10px;'>12</div>")
+    p0.insert_htmlbox(fitz.Rect(300, 540, 395, 565), "<div style='font-size:10px;'>Chiến Nguyễn</div>")
+
+    # Page 1: control page with same watermark template PLUS a real dark-ink diagram in core
+    p1 = doc.new_page(width=420, height=595)
+    p1.insert_htmlbox(
+        fitz.Rect(30, 28, 390, 56),
+        "<div style='font-size:10px;'>Tài liệu miễn phí cung cấp cho cộng đồng không bán dưới mọi hình thức</div>",
+    )
+    for row_y in range(140, 440, 28):
+        p1.draw_rect(fitz.Rect(80, row_y, 340, row_y + 12), color=(0.15, 0.15, 0.15), fill=(0.15, 0.15, 0.15))
+    p1.insert_htmlbox(fitz.Rect(30, 540, 140, 565), "<div style='font-size:10px;'>Khosachquy.com</div>")
+    p1.insert_htmlbox(fitz.Rect(195, 540, 225, 565), "<div style='font-size:10px;'>13</div>")
+    p1.insert_htmlbox(fitz.Rect(300, 540, 395, 565), "<div style='font-size:10px;'>Chiến Nguyễn</div>")
+    doc.save(str(pdf_path))
+    doc.close()
+
+    # 1. Verify step2.75_qa_sweep ignores WATERMARK_BANNER_RE in scaffold coverage & accepts both marginalia-only and blank
+    png0 = tmp_path / "page_0.png"
+    scaf0_path = tmp_path / "page_0.scaffold.json"
+    with fitz.open(pdf_path) as check_doc:
+        check_doc.load_page(0).get_pixmap(dpi=250).save(str(png0))
+        scaf0 = analyze_page_image(png0, page_id=0, page_index=0, use_ocr=False, pdf_doc=check_doc)
+    write_scaffold_json(scaf0, scaf0_path)
+    stats0 = qa_mod._analyze_scaffold_coverage(scaf0)
+    assert stats0["reliable_chars"] < 35, stats0
+
+    png_sha = hashlib.sha256(png0.read_bytes()).hexdigest()
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(
+        json.dumps({
+            "total_pages": 1,
+            "pdf_vision_only": True,
+            "pages": [1],
+            "slices": [
+                {"slice_id": "s-wm-1", "source_pages": [1]},
+                {"slice_id": "s-wm-2", "source_pages": [1]},
+            ],
+            "rendered_pages": [
+                {
+                    "page_id": 0,
+                    "png_path": str(png0.resolve()),
+                    "png_name": png0.name,
+                    "png_sha256": png_sha,
+                    "scaffold_path": str(scaf0_path.resolve()),
+                }
+            ],
+        }),
+        encoding="utf-8",
+    )
+
+    md_dir = tmp_path / "md_marg"
+    md_dir.mkdir()
+    (md_dir / "page_0.md").write_text(
+        f"<!-- VISION_SOURCE: {png0.resolve()} sha256={png_sha} -->\n"
+        "<a id='0-0' box='[0.08, 0.05, 0.86, 0.09]'></a>\n"
+        "<:: Tài liệu miễn phí cung cấp cho cộng đồng không bán dưới mọi hình thức : marginalia ::>\n\n"
+        "<a id='0-1' box='[0.08, 0.91, 0.29, 0.95]'></a>\n<:: Khosachquy.com : marginalia ::>\n\n"
+        "<a id='0-2' box='[0.48, 0.91, 0.53, 0.95]'></a>\n<:: 12 : marginalia ::>\n\n"
+        "<a id='0-3' box='[0.74, 0.91, 0.92, 0.95]'></a>\n<:: Chiến Nguyễn : marginalia ::>\n",
+        encoding="utf-8",
+    )
+    rep_marg = qa_mod.run_qa(md_dir, manifest_path, slice_id="s-wm-1", soft_policy="reject")
+    assert "0" in (rep_marg.get("valid_page_hashes") or {}), rep_marg
+
+    md_dir_blank = tmp_path / "md_blank"
+    md_dir_blank.mkdir()
+    (md_dir_blank / "page_0.md").write_text(
+        f"<!-- VISION_SOURCE: {png0.resolve()} sha256={png_sha} -->\n<!-- TRANG TRỐNG - ĐÃ XÁC MINH -->\n",
+        encoding="utf-8",
+    )
+    rep_blank = qa_mod.run_qa(md_dir_blank, manifest_path, slice_id="s-wm-2", soft_policy="reject")
+    assert "0" in (rep_blank.get("valid_page_hashes") or {}), rep_blank
+
+    # 2. Verify page_repair salvages Page 0 (both marginalia-only and blank) while flagging omitted dark diagram on Page 1
+    marg_rec = {
+        "is_gen2": True,
+        "raw_md": "Tài liệu miễn phí cung cấp cho cộng đồng không bán dưới mọi hình thức\n\nKhosachquy.com\n\n12\n\nChiến Nguyễn\n",
+        "blocks": [
+            {"type": "marginalia", "box": [0.08, 0.05, 0.86, 0.09], "text": "Tài liệu miễn phí cung cấp cho cộng đồng không bán dưới mọi hình thức"},
+            {"type": "marginalia", "box": [0.08, 0.91, 0.29, 0.95], "text": "Khosachquy.com"},
+            {"type": "marginalia", "box": [0.48, 0.91, 0.53, 0.95], "text": "12"},
+            {"type": "marginalia", "box": [0.74, 0.91, 0.92, 0.95], "text": "Chiến Nguyễn"},
+        ],
+    }
+    blank_rec = {"is_gen2": True, "raw_md": "<!-- TRANG TRỐNG - ĐÃ XÁC MINH -->\n", "blocks": []}
+    with fitz.open(pdf_path) as check_doc:
+        aud_marg = audit_existing_pages({0: marg_rec, 1: marg_rec}, check_doc, 2)
+        aud_blank = audit_existing_pages({0: blank_rec, 1: blank_rec}, check_doc, 2)
+
+    assert 1 not in aud_marg["defects_by_page_1based"] and 0 in aud_marg["salvaged_pids"], aud_marg
+    assert aud_marg["defects_by_page_1based"].get(2) == "truncated_scan", aud_marg
+    assert 1 not in aud_blank["defects_by_page_1based"] and 0 in aud_blank["salvaged_pids"], aud_blank
+    assert aud_blank["defects_by_page_1based"].get(2) == "empty_page", aud_blank
+
+
+
 
 
 

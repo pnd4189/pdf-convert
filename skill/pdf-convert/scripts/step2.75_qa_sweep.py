@@ -25,6 +25,7 @@ import os
 import re
 import sys
 import tempfile
+import unicodedata
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -34,6 +35,7 @@ from lib.ade_grounding import (
     LEADER_PUNCT_RE,
     REPEATED_CHAR_RUN_RE,
     THOUGHT_LEAK_RE,
+    WATERMARK_BANNER_RE,
     WATERMARK_URL_LINE_RE,
     extract_visible_body_chars,
     has_leaked_vision_source,
@@ -291,8 +293,8 @@ def _analyze_scaffold_coverage(scaf_data: dict | None) -> dict:
         for ln in raw_lines:
             if not isinstance(ln, dict):
                 continue
-            txt = str(ln.get("text") or "")
-            if WATERMARK_URL_LINE_RE.search(txt):
+            txt = unicodedata.normalize("NFC", str(ln.get("text") or ""))
+            if WATERMARK_URL_LINE_RE.search(txt) or WATERMARK_BANNER_RE.search(txt):
                 continue
             n_chars = len(re.sub(r"\s+", "", REPEATED_CHAR_RUN_RE.sub("", LEADER_PUNCT_RE.sub("", txt))))
             if text_source in {"pdf_native", "pdf_hybrid"}:
