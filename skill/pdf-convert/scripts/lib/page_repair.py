@@ -446,8 +446,12 @@ def _extract_grounded_coverage_boxes(rec: dict[str, Any]) -> list[list[float]]:
         bchars = extract_visible_body_chars(text)
         if bchars < 1:
             return
-        max_h = max(0.18, min(0.85, 0.035 * max(1.0, bchars / 8.0)))
-        if (box[3] - box[1]) <= max_h:
+        bw = box[2] - box[0]
+        bh = box[3] - box[1]
+        area = bw * bh
+        max_area = max(0.18, min(0.78, 0.0018 * bchars))
+        shape_ok = (bw <= 0.22) or (bh <= max(0.30, min(0.88, 0.035 * max(1.0, bchars / 8.0))))
+        if area <= max_area and shape_ok:
             boxes.append(box)
 
     if rec.get("is_gen2"):
@@ -710,21 +714,21 @@ def audit_existing_pages(
                 _flag(global_pid, "empty_page")
                 continue
         elif not has_tbl:
-            if ink_bands >= 6 and dark_ink >= 0.025 and vis_chars < 55:
-                _flag(global_pid, "truncated_scan")
-                continue
-            if (
+            low_char_suspect = ink_bands >= 6 and dark_ink >= 0.025 and vis_chars < 55
+            low_density_suspect = (
                 med_chars_per_ink is not None
                 and ink_bands >= 10
                 and dark_ink >= 0.040
                 and (vis_chars / dark_ink) < 0.36 * med_chars_per_ink
-            ):
-                cov_boxes = _extract_grounded_coverage_boxes(existing_by_pid.get(global_pid) or {})
-                if cov_boxes:
-                    uncov_ink, uncov_bands = _page_ink_stats(pdf_page, mask_boxes=cov_boxes)
-                    if uncov_ink < 0.010 and uncov_bands <= 2:
-                        salvaged_pids.append(global_pid)
-                        continue
+            )
+            if low_char_suspect or low_density_suspect:
+                if vis_chars >= 4:
+                    cov_boxes = _extract_grounded_coverage_boxes(existing_by_pid.get(global_pid) or {})
+                    if cov_boxes:
+                        uncov_ink, uncov_bands = _page_ink_stats(pdf_page, mask_boxes=cov_boxes)
+                        if uncov_ink < 0.010 and uncov_bands <= 2:
+                            salvaged_pids.append(global_pid)
+                            continue
                 _flag(global_pid, "truncated_scan")
                 continue
         salvaged_pids.append(global_pid)

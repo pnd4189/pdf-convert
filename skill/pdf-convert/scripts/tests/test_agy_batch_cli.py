@@ -1275,13 +1275,23 @@ def test_page_repair_accepts_giant_display_title_scan_but_flags_real_truncation(
         for y, txt, fs in lines:
             page.insert_text((90, y), txt, fontsize=fs)
 
+    def _draw_minimalist_half_title_page(page: fitz.Page) -> None:
+        # 3-line giant half-title + narrow vertical CJK calligraphy strip on the right (vis_chars < 55)
+        for row_y in (145, 210, 275):
+            page.draw_rect(fitz.Rect(180, row_y, 510, row_y + 42), color=(0, 0, 0), fill=(0, 0, 0))
+        for k in range(6):
+            cy = 395 + k * 48
+            page.draw_rect(fitz.Rect(480, cy, 520, cy + 32), color=(0, 0, 0), fill=(0, 0, 0))
+
     pdf_path = tmp_path / "display_title_and_trunc.pdf"
     doc = fitz.open()
     for _ in range(6):
         _add_raster_page(doc, _draw_dense_prose)
-    _add_raster_page(doc, _draw_giant_title_page)  # pid 6 (1-based page 7): display title
-    _add_raster_page(doc, _draw_dense_prose)       # pid 7 (1-based page 8): genuinely truncated
-    _add_raster_page(doc, _draw_dense_prose)       # pid 8 (1-based page 9): truncated + fake inflated box
+    _add_raster_page(doc, _draw_giant_title_page)         # pid 6 (1-based page 7): display title
+    _add_raster_page(doc, _draw_dense_prose)              # pid 7 (1-based page 8): genuinely truncated
+    _add_raster_page(doc, _draw_dense_prose)              # pid 8 (1-based page 9): truncated + fake inflated box
+    _add_raster_page(doc, _draw_minimalist_half_title_page)  # pid 9 (1-based page 10): <55-char half-title + vertical CJK
+    _add_raster_page(doc, _draw_dense_prose)              # pid 10 (1-based page 11): <55-char truncated + fake half-page box
     doc.save(str(pdf_path))
     doc.close()
 
@@ -1298,6 +1308,12 @@ def test_page_repair_accepts_giant_display_title_scan_but_flags_real_truncation(
     ]
     title_md = "\n\n".join(b["text"] for b in title_blocks) + "\n"
     trunc_md = "\n".join(f"{i + 1:02d}. {dense_line}" for i in range(2)) + "\n"
+    half_title_blocks = [
+        {"type": "text", "box": [0.294, 0.165, 0.865, 0.382], "text": "# TAM LONG DIEM HUYET NHAP LINH"},
+        {"type": "text", "box": [0.802, 0.462, 0.881, 0.820], "text": "## 寻龙点穴入灵"},
+    ]
+    half_title_md = "\n\n".join(b["text"] for b in half_title_blocks) + "\n"
+    short_trunc_md = "01. Phong thuy Huyen Khong Phi Tinh.\n"
 
     existing: dict[int, dict] = {}
     for pid in range(6):
@@ -1317,17 +1333,28 @@ def test_page_repair_accepts_giant_display_title_scan_but_flags_real_truncation(
         "raw_md": trunc_md,
         "blocks": [{"type": "text", "box": [0.08, 0.08, 0.92, 0.92], "text": trunc_md}],
     }
+    existing[9] = {"is_gen2": True, "raw_md": half_title_md, "blocks": half_title_blocks}
+    existing[10] = {
+        "is_gen2": True,
+        "raw_md": short_trunc_md,
+        "blocks": [{"type": "text", "box": [0.10, 0.08, 0.90, 0.60], "text": short_trunc_md}],
+    }
 
     with fitz.open(pdf_path) as check_doc:
-        # Confirm pid 6 actually hits the high-ink / low-chars-per-ink display-title geometry
+        # Confirm pid 6 hits density suspect and pid 9 hits <55-char high-ink suspect
         title_ink, title_bands = _page_ink_stats(check_doc.load_page(6))
         assert title_ink >= 0.040 and title_bands >= 10, (title_ink, title_bands)
-        audit = audit_existing_pages(existing, check_doc, 9)
+        ht_ink, ht_bands = _page_ink_stats(check_doc.load_page(9))
+        assert ht_ink >= 0.025 and ht_bands >= 6, (ht_ink, ht_bands)
+        audit = audit_existing_pages(existing, check_doc, 11)
 
     assert 7 not in audit["defects_by_page_1based"], audit
     assert 6 in audit["salvaged_pids"], audit
     assert audit["defects_by_page_1based"].get(8) == "truncated_scan", audit
     assert audit["defects_by_page_1based"].get(9) == "truncated_scan", audit
+    assert 10 not in audit["defects_by_page_1based"], audit
+    assert 9 in audit["salvaged_pids"], audit
+    assert audit["defects_by_page_1based"].get(11) == "truncated_scan", audit
 
 
 
