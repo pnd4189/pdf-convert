@@ -81,6 +81,14 @@ Accept all requests under one `/pdf-convert` surface:
   diagonal overlays, visual blobs, horizontal ink-band boxes) without injecting noisy OCR text hints;
   Gemini Vision transcribes 100% of text, Vietnamese/Hán-Nôm diacritics, tables, and diagrams directly
   from crisp 250-DPI PNGs.
+- **Mandatory pre-OCR vertical split for 2-page spread scans (`scan gộp 2 trang` / 2-up spreads):**
+  Never run Vision OCR directly on an unsplit 2-page spread (prevents Gemini Neon from cross-reading
+  left/right facing pages or columns). Before `plan`/`next-slice`, inspect post-rotation page aspect
+  ratios on a staged local copy (never mutating the original source PDF): losslessly split every
+  2-up spread page (`width > height` facing pages) vertically along the center gutter into two single
+  pages in true reading order (**Left → Right** for LTR horizontal Vietnamese/English/modern CJK;
+  **Right → Left** for vertical RTL `豎排` Traditional Chinese/Hán-Nôm), while keeping single-page
+  portrait covers/inserts unsplit.
 - **Neon-first prioritization & empirically verified effort defaults (Google `thinking_level` + OmniDocBench + 2026-11-29 5-page benchmark):**
   - **Primary (`heavy_vision` — default for all scanned, tabular, diagram, and Huyền Học pages):**
     **`Gemini 4 Neon (Medium)`** (`medium` effort) — matches `Neon High` verbatim on 12-palace Tử Vi
