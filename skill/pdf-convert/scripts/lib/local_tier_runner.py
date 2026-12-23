@@ -349,6 +349,34 @@ def _escape_html_cell(val: Any) -> str:
     return "<br>".join(lines)
 
 
+def _squash(text: str) -> str:
+    return re.sub(r"\s", "", text)
+
+
+def _cell_spans(ftab: Any, nrows: int, ncols: int) -> dict[tuple[int, int], tuple[int, int]]:
+    """Rows and columns each cell covers, measured from cell boxes: a None cell alone cannot tell a rowspan from a colspan."""
+    grid = [list(r.cells) for r in ftab.rows]
+    tops: dict[int, float] = {}
+    lefts: dict[int, float] = {}
+    for r, row in enumerate(grid):
+        for c, box in enumerate(row):
+            if box:
+                tops[r] = min(tops.get(r, box[1]), box[1])
+                lefts[c] = min(lefts.get(c, box[0]), box[0])
+    spans: dict[tuple[int, int], tuple[int, int]] = {}
+    for r, row in enumerate(grid):
+        for c, box in enumerate(row):
+            if not box:
+                continue
+            down = across = 1
+            while r + down < nrows and tops.get(r + down, box[3]) < box[3] - 1:
+                down += 1
+            while c + across < ncols and lefts.get(c + across, box[2]) < box[2] - 1:
+                across += 1
+            spans[(r, c)] = (down, across)
+    return spans
+
+
 def _build_html_table_from_fitz(
     ftab: Any,
     page_id: int,
@@ -379,22 +407,20 @@ def _build_html_table_from_fitz(
     table_id = next_id + 1
     cid = next_id + 2
     html_rows: list[str] = []
+    spans = _cell_spans(ftab, len(rows), ncols)
+    covered: set[tuple[int, int]] = set()
     for r_idx, row in enumerate(rows):
         padded = list(row) + [None] * (ncols - len(row))
         cells_html: list[str] = []
-        c_idx = 0
-        while c_idx < ncols:
-            val = padded[c_idx]
-            # Merge trailing horizontal None cells inside same row as colspan when preceded by text
-            span = 1
-            if val is not None and str(val).strip():
-                while c_idx + span < ncols and padded[c_idx + span] is None:
-                    span += 1
+        for c_idx, val in enumerate(padded):
+            if (r_idx, c_idx) in covered:
+                continue
+            down, across = spans.get((r_idx, c_idx), (1, 1))
+            covered.update((r_idx + i, c_idx + j) for i in range(down) for j in range(across))
             tag = "th" if r_idx == 0 else "td"
-            span_attr = f" colspan='{span}'" if span > 1 else ""
+            span_attr = (f" colspan='{across}'" if across > 1 else "") + (f" rowspan='{down}'" if down > 1 else "")
             cells_html.append(f"<{tag} id='{page_id}-{cid}'{span_attr}>{_escape_html_cell(val)}</{tag}>")
             cid += 1
-            c_idx += span
         html_rows.append("<tr>" + "".join(cells_html) + "</tr>")
 
     block = (
@@ -546,10 +572,16 @@ def build_tier0_ade_markdown(
     for y_top, t_md, t_box in table_items:
         ordered_chunks.append((y_top, t_box[0], t_md))
 
+    # A title that touches a table lies within the box tolerance; it is dropped only when the table really holds it.
+    table_text = _squash(html.unescape(re.sub(r"<[^>]+>", "", "".join(md for _, md, _ in table_items))))
     for tb in text_blocks:
         box = tb["box"]
         if any(_box_inside(box, tbx) for tbx in found_table_boxes):
-            continue
+            outside = [ln for ln in tb["lines"] if _squash(ln) not in table_text]
+            if not outside:
+                continue
+            if len(outside) < len(tb["lines"]) or any(_box_inside(box, tbx, tol=0.0) for tbx in found_table_boxes):
+                return None, "table_text_mismatch"
         txt = tb["text"].strip()
         if not txt:
             continue

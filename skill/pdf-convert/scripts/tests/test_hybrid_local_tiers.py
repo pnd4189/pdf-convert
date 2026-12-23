@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -310,6 +311,33 @@ def test_tier0_only_pass_does_not_wait_for_a_render(tmp_path: Path, capsys, monk
     rc, out = _run(["local-pass", "--file", str(pdf), "--output-dir", str(tmp_path / "out"),
                     "--state-root", str(tmp_path / "state"), "--tier0-only", "--max-local-pages", "0"], capsys)
     assert rc == 0 and out["status"] == "book_complete"
+
+
+def test_chart_table_keeps_its_merged_centre_and_the_title_above_it(tmp_path: Path, capsys):
+    """A 4x4 chart whose 2x2 centre is one cell, with a title touching its top edge."""
+    doc = fitz.open()
+    page = doc.new_page(width=595, height=842)
+    x0, y0, w, h = 60, 200, 100, 60
+    for r in range(4):
+        for c in range(4):
+            if r in (1, 2) and c in (1, 2):
+                continue
+            page.draw_rect(fitz.Rect(x0 + c * w, y0 + r * h, x0 + (c + 1) * w, y0 + (r + 1) * h))
+            page.insert_text((x0 + c * w + 8, y0 + r * h + 20), f"cell {r}{c}", fontsize=11)
+    page.insert_text((x0 + w + 8, y0 + h + 20), "centre", fontsize=11)
+    page.insert_text((x0, y0 - 4), "Chart title", fontsize=11)
+    _write_lines(page, 60, 500, PROSE)
+    pdf = tmp_path / "chart.pdf"
+    doc.save(pdf)
+    rc, out = _run(["local-pass", "--file", str(pdf), "--output-dir", str(tmp_path / "out"), "--state-root", str(tmp_path / "state"),
+                    "--tier0-only", "--max-local-pages", "0"], capsys)
+    assert (rc, out["status"]) == (0, "book_complete"), out
+    md = (tmp_path / "out" / "chart.md").read_text(encoding="utf-8")
+    assert md.count("Chart title") == 1 and md.index("Chart title") < md.index("<table")
+    rows = [re.findall(r"<t[hd] id='[^']+'([^>]*)>([^<]*)<", row) for row in re.findall(r"<tr>(.*?)</tr>", md)]
+    assert [len(r) for r in rows] == [4, 3, 2, 4]
+    assert rows[1][1] == (" colspan='2' rowspan='2'", "centre")
+    assert [text for _, text in rows[2]] == ["cell 20", "cell 23"] and rows[2][0][0] == ""
 
 
 def test_guard_only_targets_llama_servers_of_this_skill(monkeypatch):
