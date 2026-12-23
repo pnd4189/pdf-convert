@@ -399,6 +399,12 @@ def _build_html_table_from_fitz(
     if non_empty_cells < 3:
         return None, None, next_id
 
+    spans = _cell_spans(ftab, len(rows), ncols)
+    held_rows = {r + i for (r, c), (down, _) in spans.items() if c < len(rows[r]) and str(rows[r][c] or "").strip() for i in range(down)}
+    if not {0, len(rows) - 1} <= held_rows:
+        # Arrows and dotted lines drawn over a chart become grid lines and add empty rows around it.
+        return None, None, next_id
+
     t_box = _clamp_box(tb[0] / page_w, tb[1] / page_h, tb[2] / page_w, tb[3] / page_h)
     if t_box is None:
         return None, None, next_id
@@ -407,7 +413,6 @@ def _build_html_table_from_fitz(
     table_id = next_id + 1
     cid = next_id + 2
     html_rows: list[str] = []
-    spans = _cell_spans(ftab, len(rows), ncols)
     covered: set[tuple[int, int]] = set()
     for r_idx, row in enumerate(rows):
         padded = list(row) + [None] * (ncols - len(row))
@@ -577,7 +582,12 @@ def build_tier0_ade_markdown(
     for tb in text_blocks:
         box = tb["box"]
         if any(_box_inside(box, tbx) for tbx in found_table_boxes):
-            outside = [ln for ln in tb["lines"] if _squash(ln) not in table_text]
+            outside = []
+            for ln in tb["lines"]:
+                if _squash(ln) in table_text:
+                    table_text = table_text.replace(_squash(ln), "\n", 1)
+                else:
+                    outside.append(ln)
             if not outside:
                 continue
             if len(outside) < len(tb["lines"]) or any(_box_inside(box, tbx, tol=0.0) for tbx in found_table_boxes):

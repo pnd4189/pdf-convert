@@ -6,6 +6,7 @@ import json
 import re
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import cv2
 import fitz
@@ -338,6 +339,19 @@ def test_chart_table_keeps_its_merged_centre_and_the_title_above_it(tmp_path: Pa
     assert [len(r) for r in rows] == [4, 3, 2, 4]
     assert rows[1][1] == (" colspan='2' rowspan='2'", "centre")
     assert [text for _, text in rows[2]] == ["cell 20", "cell 23"] and rows[2][0][0] == ""
+
+
+def test_grid_with_an_empty_outer_row_goes_to_the_vision_model():
+    """A dotted arrow drawn above a chart adds an empty row, so the detected grid no longer matches the picture."""
+    def table(texts):
+        cells = [[(60 * c, 40 * r, 60 * c + 60, 40 * r + 40) for c in range(3)] for r in range(len(texts))]
+        return SimpleNamespace(bbox=(0, 0, 180, 40 * len(texts)), extract=lambda: texts, rows=[SimpleNamespace(cells=row) for row in cells])
+
+    body = [["a", "b", "c"], ["d", "", "e"]]
+    build = local_tier_runner._build_html_table_from_fitz
+    assert build(table(body), 0, 0, 595, 842)[0].count("<tr>") == 2
+    assert build(table([["", "", ""], *body]), 0, 0, 595, 842)[0] is None
+    assert build(table([*body, ["", None, ""]]), 0, 0, 595, 842)[0] is None
 
 
 def test_guard_only_targets_llama_servers_of_this_skill(monkeypatch):
