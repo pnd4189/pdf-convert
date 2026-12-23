@@ -3,8 +3,8 @@ name: pdf-convert
 description: >-
   Convert PDFs (especially scanned books, complex tables, diagrams, and Vietnamese/CJK layouts)
   to LandingAI-grade Visually Grounded Markdown and ADE JSON with normalized block, table-cell,
-  and line-level bounding boxes. Digital pages are read locally for free; hard pages go to Gemini
-  vision through Antigravity (`agy`), which other agents call headless.
+  and line-level bounding boxes. Digital pages are read locally for free; hard pages are read by the
+  vision model of the agent running the skill (Claude Code, Codex or Antigravity `agy`).
   Use when OCR-ing a PDF, converting a large 800+ page book or 50-100 book folder with dynamic
   model routing, or checking/resuming a pdf-convert batch. Not for plain TXT/DOCX/EPUB format
   conversion without coordinate grounding (use convert-doc) or editing Office files (use officecli).
@@ -13,8 +13,8 @@ when_to_use: >-
   visually grounded Markdown or LandingAI-style ADE JSON with bounding boxes, extract complex
   tables/horoscope grids/diagrams with coordinates, or check/resume a pdf-convert batch.
 compatibility: >-
-  Linux (x86_64/arm64) or macOS. Runs inside Antigravity (`agy`) or from any other agent that can call
-  `agy -p`. Requires Python 3.10+ venv ($HOME/.claude/skills/.venv/bin/python3) with PyMuPDF, OpenCV,
+  Linux (x86_64/arm64) or macOS. Runs in any agent that can read images (Claude Code, Codex, Antigravity
+  `agy`). Requires Python 3.10+ venv ($HOME/.claude/skills/.venv/bin/python3) with PyMuPDF, OpenCV,
   Pillow and pypdf. Local OCR (Tier 1) is optional. Zero external API keys or Vertex AI calls.
 metadata:
   version: "4.2.0"
@@ -27,30 +27,50 @@ metadata:
 Convert single PDFs, massive 800+ page books, or entire folders of 50–100 PDFs into verbatim,
 visually grounded Markdown (`<book>.md`) and **LandingAI's latest Gen2 (`dpt-3` / OpenAPI v1.1.0)
 hierarchical ADE JSON** (`<book>.json`, plus `<book>.provenance.json` and optional `--export-v1`
-legacy flat sidecar). Pages that need a cloud model use **only `agy` on your Google AI Pro / AI Ultra
-quota pool** — zero external APIs, zero Vertex AI, zero hardcoded model IDs in the pipeline, and `O(1)`
-temporary RAM/disk hygiene.
+legacy flat sidecar). Hard pages are read by the vision model of the agent that runs the skill: Gemini in
+`agy`, Claude in Claude Code, GPT in Codex — zero external APIs, zero Vertex AI, zero hardcoded model IDs in
+the pipeline, and `O(1)` temporary RAM/disk hygiene.
 
 ## Which agent is running this
 
-- **Inside `agy`:** follow the Workflow section.
-- **Any other agent (Claude Code, Codex, pi, OpenCode, Hermes, a cron job):** never transcribe pages with
-  your own model. Run the free local pass, then hand the remaining pages to the unmodified `agy` as one
-  whole headless task, with every flag before `-p`:
-  ```bash
-  # 1. Free: 2-up split, triage, Tier 0 (and Tier 1 where installed)
-  $HOME/.claude/skills/.venv/bin/python3 <skill-dir>/scripts/agy_batch_cli.py local-pass \
-    --file "<book.pdf>" --output-dir "<out>" --state-root "<state>" --max-local-pages 0
-  # 2. Only when step 1 returned "needs_neon"
-  agy --model gemini-4-neon-medium --print-timeout 65m --dangerously-skip-permissions --sandbox \
-    --add-dir "<out>" --add-dir "<state>" --add-dir "<folder of book.pdf>" \
-    -p '/pdf-convert --file "<book.pdf>" --output "<out>" --state-root "<state>" --max-pages 20'
-  # 3. Repeat step 2 until this prints "HEALTH: DONE"
-  $HOME/.claude/skills/.venv/bin/python3 <skill-dir>/scripts/agy_batch_cli.py status --state-root "<state>"
-  ```
-  Step 1 returns `book_complete` (finished, no cloud call), `needs_neon`, `partial_cap` (run it again) or
-  `yielded_for_render` (the machine is rendering video; try again later). Use absolute paths and a separate
-  `<state>` folder per job, outside `<out>`. Step 2 takes minutes, so run it in the background, one at a time.
+The agent that was asked to do the job reads the hard pages with its own model:
+
+- **Inside `agy`:** follow the Workflow section (Gemini through `swarm` or `run_workflow`).
+- **Claude Code, Codex and other agents that can look at images:** follow "Reading pages with your own
+  model" below. Do not hand the job to `agy`; the owner opens `agy` directly when they want Gemini.
+- **Schedulers and agents without vision (Hermes, a cron job):** run `local-pass`, then give the whole
+  remaining job to the unmodified `agy`, all flags before `-p`, one run at a time, until `status` prints
+  `HEALTH: DONE` (`scripts/hermes_autonomous_batch.py` does this):
+  `agy --model gemini-4-neon-medium --print-timeout 65m --dangerously-skip-permissions --sandbox --add-dir "<out>" --add-dir "<state>" --add-dir "<folder of book.pdf>" -p '/pdf-convert --file "<book.pdf>" --output "<out>" --state-root "<state>" --max-pages 20'`
+
+### Reading pages with your own model
+
+Use absolute paths and one `<state>` folder per job, outside `<out>`. Below, `cli` stands for
+`$HOME/.claude/skills/.venv/bin/python3 <skill-dir>/scripts/agy_batch_cli.py`.
+
+1. **Free local pass:** `cli local-pass --file "<book.pdf>" --output-dir "<out>" --state-root "<state>" --max-local-pages 0`.
+   Add `--tier0-only` when the wording must be exact (see Tier 1 below). It returns `book_complete`
+   (finished), `needs_neon` (pages are left for you), `partial_cap` (run it again) or `yielded_for_render`
+   (the machine is rendering video; try later). For a folder use `cli plan --folder`; for a broken JSON use
+   `cli repair` (Workflow steps 2 and 2b).
+2. **Get a slice:** `cli next-slice --state-root "<state>" --all-neon` returns one or two pages, or `done`.
+3. **Read it:** open `prompt_path` once per session for the output contract, and its "CV Spatial Scaffold"
+   part for every slice. Open every file in `png_paths` with your image tool. Never write a page you have
+   not looked at, and never fill it in from the scaffold, from Tier 1 output or from memory.
+4. **Check doubtful characters:** where an accent or a similar-looking character is unclear, crop and enlarge
+   that spot of the PNG and look again. Keep the book's own spelling, even when it is old or wrong.
+5. **Write** `<md_dir>/page_<page_id>.md` for each page, with the exact `png_path` and `png_sha256` from
+   `render_manifest` on line 1.
+6. **Commit:** `cli commit-slice --state-root "<state>" --slice-dir "<slice_dir>" --model-used "<your model id>"`.
+   Pages listed in `failed_heavy` come back in the next slice: look at them again and fix the real problem.
+   After three failures the book is marked `failed`.
+7. **Repeat from step 2** until `next-slice` returns `done`, then run `cli status --state-root "<state>"`.
+
+Two scanned pages use a few thousand tokens of images plus the text you write, so tell the user how many pages
+are left before a long book, and stop at their limit with `--max-pages N --pages-done-this-run K`. State is
+saved after every commit, so any later session continues with the same `<state>`. For more than about 20 pages,
+let one subagent at a time do steps 2 to 7 for about 10 slices, so the page images stay out of the main
+conversation. Never run two readers on the same `<state>`.
 
 ## Three tiers
 
@@ -67,13 +87,13 @@ Every page goes to the cheapest tier that can read it, and all tiers pass the sa
    - **Not verbatim.** Measured on 2026-12-23 on a few pages: about 1 printed Vietnamese word in 20 had a wrong
      letter or accent (`QUẺ` → `QUẾ`), about 1 Chinese character in 100 was wrong, running headers and page
      numbers were dropped, and the QA gate accepted all of it. When exact wording matters, run
-     `local-pass --tier0-only --max-local-pages 0` first: every scan of that book then goes to Gemini vision.
+     `local-pass --tier0-only --max-local-pages 0` first: every scan of that book then goes to Tier 2.
    - `scripts/install_local_ocr_models.sh` downloads about 1.9 GB of third-party binaries and weights. Run it
      only on a machine whose owner asked for local OCR there; without it everything else works the same.
    - Xiaomi-OCR-0-vi is licensed CC-BY-NC-4.0 (non-commercial). For commercial work set `PDF_COMMERCIAL_VI=1`,
      which uses HunyuanOCR for Vietnamese (install with `--with-hunyuan`).
    - `lib/render_guard.py` unloads the model while a video render or other heavy work is running.
-3. **Tier 2, Gemini vision in `agy`:** everything else, following the Workflow section.
+3. **Tier 2, the vision model of the running agent:** everything else (see "Which agent is running this").
 
 ## Activation boundary
 
@@ -106,12 +126,12 @@ Accept all requests under one `/pdf-convert` surface:
 | `--export-v1` | `false` | Also emit legacy Gen1 flat `<book>.ade_v1.json` sidecar (default `<book>.json` is already latest LandingAI Gen2 `dpt-3` / OpenAPI v1.1.0) |
 | `--dry-run` / `--status` / `--retry-failed` | — | Preview plan (0 quota), print live `HEALTH:` & temp MB, or retry failed PDFs |
 | `--no-presplit` | `false` | Keep landscape pages whole (`plan` splits 2-up spreads by default). Use it for a scanned landscape document that is not a two-page spread |
-| `--no-local-ocr` | `false` | `next-slice` only: skip Tier 0 and Tier 1 and send every page to Gemini vision |
+| `--no-local-ocr` | `false` | `next-slice` only: skip Tier 0 and Tier 1 and send every page to Tier 2 |
 | `--no-swarm` | `false` | Use `run_workflow` (`agy_pdf_workflow.py`) instead of exact-effort micro-workers |
 
 ## Authority and safety boundaries
 
-- **`agy` quota pool only for cloud calls:** Never call Vertex AI, Gemini external APIs,
+- **No model APIs:** the running agent's own model does the reading. Never call Vertex AI, Gemini external APIs,
   LandingAI APIs, or read Google OAuth/key files during conversion. Never use `gemini -p`.
   Headless `agy -p "/pdf-convert ..."` is allowed since the owner's rule of 2026-12-02
   (Antigravity Terms section 6) when the owner assigns the job, e.g. Hermes supervising it:
@@ -119,17 +139,17 @@ Accept all requests under one `/pdf-convert` surface:
   `--dangerously-skip-permissions --sandbox` because headless mode cannot ask for permissions
   (verified 2026-12-10: 1-page `--file` run finished in 43 s). Never reuse agy's OAuth token
   elsewhere or use agy as a raw model backend for another agent.
-- **Dynamic live model discovery (zero hardcoded model IDs):** Always discover available `agy`
+- **In `agy`: dynamic live model discovery (zero hardcoded model IDs):** Always discover available `agy`
   models and live `quota_remaining` at session start via `swarm(action="models", all=True)`
   (explicitly authorized by this skill) and resolve roles through `scripts/lib/model_selector.py`.
 - **No weak OCR engines:** Never run `RapidOCR`, Tesseract or a Docling text dump during `/pdf-convert`
-  conversion, QA, or repair. Only Tier 0 and Tier 1 above may promote a page without Gemini. OpenCV (`lib/cv_grounding.py`,
+  conversion, QA, or repair. Only Tier 0 and Tier 1 above may promote a page without a vision model. OpenCV (`lib/cv_grounding.py`,
   `use_ocr=False`) computes **pure geometric pixel coordinates** (ruled table grids, merged cells,
   diagonal overlays, visual blobs, horizontal ink-band boxes) without injecting noisy OCR text hints;
-  on Tier 2 pages Gemini Vision transcribes 100% of text, Vietnamese/Hán-Nôm diacritics, tables, and
+  on Tier 2 pages the vision model transcribes 100% of text, Vietnamese/Hán-Nôm diacritics, tables, and
   diagrams directly from crisp 250-DPI PNGs.
 - **Mandatory pre-OCR vertical split for 2-page spread scans (`scan gộp 2 trang` / 2-up spreads):**
-  Never run Vision OCR directly on an unsplit 2-page spread (prevents Gemini Neon from cross-reading
+  Never run Vision OCR directly on an unsplit 2-page spread (prevents the model from cross-reading
   left/right facing pages or columns). `plan` and `local-pass` do this on a private copy, never on the
   original PDF: every page with `width > 1.2 × height` is split losslessly along the center gutter in
   true reading order (**Left → Right** for LTR horizontal Vietnamese/English/modern CJK; **Right → Left**
@@ -138,7 +158,7 @@ Accept all requests under one `/pdf-convert` surface:
   Check `split_direction`, `orig_pages` and `source_pages` in `batch-state.json` and look at one split
   spread before OCR. A failed split marks the book `failed` (`--retry-failed` tries again); a book that
   was already in progress keeps its page numbering. The output has one page per split page.
-- **Neon-first prioritization & empirically verified effort defaults (Google `thinking_level` + OmniDocBench + 2026-11-29 5-page benchmark):**
+- **In `agy`: Neon-first prioritization & empirically verified effort defaults (Google `thinking_level` + OmniDocBench + 2026-11-29 5-page benchmark):**
   - **Primary (`heavy_vision` — default for all scanned, tabular, diagram, and Huyền Học pages):**
     **`Gemini 4 Neon (Medium)`** (`medium` effort) — matches `Neon High` verbatim on 12-palace Tử Vi
     grids (`13/13` cells), Tam Phương diagonal diagrams (`0.9846` == `0.9846`), and 65-cell tables
@@ -158,6 +178,8 @@ Accept all requests under one `/pdf-convert` surface:
   read/write access.
 
 ## Workflow
+
+Steps 1 to 2b are the same for every agent. Steps 3 and 4 are for `agy`.
 
 Use `$HOME/.claude/skills/.venv/bin/python3` when present (`scripts/requirements.txt`), otherwise
 fall back to `python3` (e.g. portable or Gemini Web Task sandboxes). Resolve `<skill-dir>` to this

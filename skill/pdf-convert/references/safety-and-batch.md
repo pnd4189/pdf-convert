@@ -5,8 +5,8 @@ multi-book folders (`10–100+` books), FUSE/Google Drive mounts, or resuming af
 
 ## 1. Zero External APIs & Account Safety
 
-- Every cloud call of `/pdf-convert` runs **inside the unmodified `agy`** on your Google AI Pro / AI Ultra
-  quota pool. Tier 0 and the optional Tier 1 run on the machine itself.
+- Tier 2 pages are read by the model of the agent that runs the skill: Gemini **inside the unmodified `agy`**
+  (Google AI Pro / AI Ultra quota), Claude in Claude Code, GPT in Codex. Tier 0 and the optional Tier 1 run on the machine itself.
 - External APIs (Vertex AI, AI Studio API keys, LandingAI production calls) and `gemini -p`
   are permanently removed. Headless `agy -p "/pdf-convert ..."` is allowed since the owner's rule
   of 2026-12-02 (replacing the interactive-only rule of 2026-11-17) for jobs the owner assigns,
@@ -38,7 +38,7 @@ when the book completes. The rest of this section is Tier 2. Set `PDF_HYBRID_LOC
 
 Before calling any model, `agy_batch_cli.py next-slice` runs `lib/cv_grounding.py` locally (`use_ocr=False`,
 **zero RapidOCR / zero external OCR calls**, `0` LLM tokens) to compute pure pixel coordinates and route pages:
-- **Gemini Vision reads the pixels:** Scanned/image pages and PDFs with corrupt/TCVN3 embedded fonts receive
+- **The vision model reads the pixels:** Scanned/image pages and PDFs with corrupt/TCVN3 embedded fonts receive
   pure OpenCV ink-projection bounding boxes (`ink_projection_fallback`) with NO external OCR text hints in
   the prompt, automatically routing **100% of scanned pages, tables, diagrams, stamps, and multi-column layouts**
   to **`heavy_vision` (`Gemini 4 Neon (Medium)`, `250 DPI`, `1–2` pages/slice)**.
