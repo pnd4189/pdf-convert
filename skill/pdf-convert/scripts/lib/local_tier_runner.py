@@ -87,7 +87,7 @@ LOCAL_OCR_ROOT = Path(os.environ.get("PDF_LOCAL_OCR_ROOT", str(Path.home() / ".l
 LLAMA_BIN_DIR, LLAMA_SERVER_BIN = _find_llama_server(LOCAL_OCR_ROOT)
 MODELS_DIR = LOCAL_OCR_ROOT / "models"
 LLAMA_PORT = int(os.environ.get("PDF_LOCAL_OCR_PORT", "18089"))
-LLAMA_THREADS = int(os.environ.get("PDF_LOCAL_OCR_THREADS", "4" if HAS_LOCAL_GPU else "3"))
+LLAMA_THREADS = int(os.environ.get("PDF_LOCAL_OCR_THREADS", "4" if HAS_LOCAL_GPU else str(max(3, (os.cpu_count() or 4) // 2))))
 TIER1_MAX_PIXELS = int(os.environ.get("PDF_LOCAL_OCR_MAX_PIXELS", "1200000" if HAS_LOCAL_GPU else "900000"))
 HUNYUAN_MAX_PIXELS = int(os.environ.get("PDF_HUNYUAN_MAX_PIXELS", "1000000" if HAS_LOCAL_GPU else "620000"))
 

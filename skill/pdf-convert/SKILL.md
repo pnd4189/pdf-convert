@@ -64,7 +64,11 @@ Every page goes to the cheapest tier that can read it, and all tiers pass the sa
    and English, one `llama-server` at a time. It is on only when `~/.local/share/pdf-local-ocr/` exists, and
    only for sharp prose scans in a known language (`local-pass --lang zh|vi|en` sets it). Tables, figures,
    blurred pages, repetition loops, damaged diacritics and QA failures go to Tier 2.
-   - `scripts/install_local_ocr_models.sh` downloads about 1.8 GB of third-party binaries and weights. Run it
+   - **Not verbatim.** Measured on 2026-12-23 on a few pages: about 1 printed Vietnamese word in 20 had a wrong
+     letter or accent (`QUẺ` → `QUẾ`), about 1 Chinese character in 100 was wrong, running headers and page
+     numbers were dropped, and the QA gate accepted all of it. When exact wording matters, run
+     `local-pass --tier0-only --max-local-pages 0` first: every scan of that book then goes to Gemini vision.
+   - `scripts/install_local_ocr_models.sh` downloads about 1.9 GB of third-party binaries and weights. Run it
      only on a machine whose owner asked for local OCR there; without it everything else works the same.
    - Xiaomi-OCR-0-vi is licensed CC-BY-NC-4.0 (non-commercial). For commercial work set `PDF_COMMERCIAL_VI=1`,
      which uses HunyuanOCR for Vietnamese (install with `--with-hunyuan`).
@@ -172,7 +176,7 @@ skill directory.
    `--order`, `--recursive`, `--export-v1`, `--all-neon`, `--retry-failed`). Corrupt/unreadable
    PDFs are isolated automatically; already-verified books (`100%` exact page parity) are skipped.
    On a machine with Tier 1, run `local-pass` (see above) until it stops returning `partial_cap` before
-   step 3, because local OCR takes about 25 s per page on a CPU.
+   step 3, because local OCR takes about 15 to 40 s per page on a CPU.
 2b. **Surgical Page-Level Repair Mode (`--repair <existing.json>`):**
    When repairing an existing incomplete/broken JSON (Gen1 0-based/1-based, multi-part `[phần 1-N]`,
    or Gen2 `structure`), initialize repair instead of `plan`:

@@ -289,6 +289,21 @@ def test_tier1_needs_runtime_and_known_language(tmp_path: Path, monkeypatch):
     assert pdf_preprocessors.triage_pdf(scan, filename_hint="中州派.pdf")["lang_known"]
 
 
+def test_tier0_only_keeps_tier1_off_for_the_whole_book(tmp_path: Path, capsys, monkeypatch):
+    pdf = _spread_scan(tmp_path / "sach-scan.pdf")
+    monkeypatch.setattr(cli, "_tier1_usable", lambda *_a, **_k: True)
+    monkeypatch.setattr(local_tier_runner, "build_tier1_ade_markdown", lambda *_a, **_k: pytest.fail("Tier 1 ran"))
+    _, res = _run(
+        ["local-pass", "--file", str(pdf), "--output-dir", str(tmp_path / "out"), "--state-root", str(tmp_path / "state"),
+         "--tier0-only", "--max-local-pages", "0"],
+        capsys,
+    )
+    assert (res["status"], res["tier1_enabled"]) == ("needs_neon", False)
+    _plan(pdf, tmp_path, capsys)
+    _, job = _run(["next-slice", "--state-root", str(tmp_path / "state"), "--all-neon"], capsys)
+    assert job["status"] == "slice" and job["part_completed_before"] == 0
+
+
 def test_guard_only_targets_llama_servers_of_this_skill(monkeypatch):
     own = f"{render_guard.LOCAL_OCR_ROOT}/bin/llama-b13597/llama-server -m x.gguf"
     listing = f"  PID COMMAND ARGS\n  101 llama-server {own}\n  102 llama-server /opt/other/llama-server -m y.gguf\n"
