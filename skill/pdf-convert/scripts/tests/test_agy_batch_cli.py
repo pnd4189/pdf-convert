@@ -13,11 +13,18 @@ import sys
 from pathlib import Path
 
 import fitz
+import pytest
 
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SCRIPTS_DIR))
 
 import agy_batch_cli as cli
+
+
+@pytest.fixture(autouse=True)
+def _vision_slices_only(monkeypatch):
+    """These tests drive the vision slice loop with digital pages, which the local pass would finish first."""
+    monkeypatch.setenv("PDF_HYBRID_LOCAL", "0")
 
 
 def _make_text_pdf(path: Path, page_count: int, *, with_table_on: set[int] | None = None) -> Path:

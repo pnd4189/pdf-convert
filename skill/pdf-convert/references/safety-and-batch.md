@@ -1,12 +1,12 @@
 # Safety, Dynamic Agy Routing, Large-File Splitting & Multi-Book Hygiene
 
-Consult this reference when operating `/pdf-convert` v4.0 on large PDFs (`>200` pages / `>200 MB`),
+Consult this reference when operating `/pdf-convert` on large PDFs (`>200` pages / `>200 MB`),
 multi-book folders (`10–100+` books), FUSE/Google Drive mounts, or resuming after `agy` quota windows.
 
 ## 1. Zero External APIs & Account Safety
 
-- `/pdf-convert` v4.0 runs **100% natively inside interactive `agy`** on your Google AI Pro / AI Ultra
-  quota pool.
+- Every cloud call of `/pdf-convert` runs **inside the unmodified `agy`** on your Google AI Pro / AI Ultra
+  quota pool. Tier 0 and the optional Tier 1 run on the machine itself.
 - External APIs (Vertex AI, AI Studio API keys, LandingAI production calls) and `gemini -p`
   are permanently removed. Headless `agy -p "/pdf-convert ..."` is allowed since the owner's rule
   of 2026-12-02 (replacing the interactive-only rule of 2026-11-17) for jobs the owner assigns,
@@ -30,11 +30,15 @@ Never hardcode a model slug. At session start:
    - Returns exit code `75` with `quota_status: "exhausted"` and `quota_resets` when the entire
      Gemini pool is depleted so the orchestrator pauses cleanly.
 
-## 3. Pure Gemini Vision & Per-Page Geometric CV Routing (`scripts/lib/cv_grounding.py` + `scripts/lib/page_router.py`)
+## 3. Per-Page Routing (`scripts/lib/local_tier_runner.py`, `scripts/lib/cv_grounding.py`, `scripts/lib/page_router.py`)
+
+The local pass (`local-pass`, or the first `next-slice` of a book) promotes the pages Tier 0 and Tier 1 can
+read and writes the reason for every page to `<state-root>/routing-audit/<doc_key>.json`, which is deleted
+when the book completes. The rest of this section is Tier 2. Set `PDF_HYBRID_LOCAL=0` to skip the local pass.
 
 Before calling any model, `agy_batch_cli.py next-slice` runs `lib/cv_grounding.py` locally (`use_ocr=False`,
 **zero RapidOCR / zero external OCR calls**, `0` LLM tokens) to compute pure pixel coordinates and route pages:
-- **100% Pure Gemini Vision OCR:** Scanned/image pages and PDFs with corrupt/TCVN3 embedded fonts receive
+- **Gemini Vision reads the pixels:** Scanned/image pages and PDFs with corrupt/TCVN3 embedded fonts receive
   pure OpenCV ink-projection bounding boxes (`ink_projection_fallback`) with NO external OCR text hints in
   the prompt, automatically routing **100% of scanned pages, tables, diagrams, stamps, and multi-column layouts**
   to **`heavy_vision` (`Gemini 4 Neon (Medium)`, `250 DPI`, `1–2` pages/slice)**.
@@ -54,6 +58,10 @@ non-overlapping with `--output` and outside `brain/` because cross-conversation 
 - `batch-state.json` — atomic book/part ledger (`< 1 MB` even for 500 books).
 - `active-slice/` — at most ONE active slice (`1–4` PNGs); **wiped on every `commit-slice` and swept on every `next-slice`**.
 - `stage/` — at most ONE locally copied FUSE/rclone PDF; **deleted immediately upon book completion or failure**.
+- `presplit/<doc_key>.pdf` — private copy with 2-up spreads split into single pages; deleted on book completion
+  or failure and rebuilt by the next `plan`. `repair` rebuilds it too when the existing JSON has more pages
+  than the source PDF.
+- `local-tmp-slice/` — the one page the local pass is working on; wiped after every page.
 - `split-work/<doc_key>/` — lossless `<= 200`-page split PDFs on durable disk (never `tmpfs`),
   reused verbatim across restarts for stable checkpoints; each part PDF is deleted as soon as that
   part merges, and the directory is wiped on book completion or failure.

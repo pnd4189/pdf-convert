@@ -37,6 +37,7 @@ sys.path.insert(0, str(SCRIPT_DIR))
 
 from lib.atomic_state import write_json_atomic
 from lib.batch_manifest import COVERAGE_FLOOR, output_page_count
+from lib import pdf_preprocessors
 from lib.batch_policy import (
     CONTEXT_PNG_BYTES,
     CONTEXT_PROMPT_BYTES,
@@ -77,6 +78,7 @@ STATE_FILENAME = "batch-state.json"
 DEFAULT_STATE_ROOT = str(Path.home() / ".local/state/pdf-convert-agy")
 PIPELINE_VERSION = 6
 MAX_HEAVY_PAGE_RETRIES = 3
+SPLIT_META_KEYS = ("orig_source", "presplit_source", "orig_pages", "spread_pages", "split_direction")
 
 
 def _load_module(name: str, filename: str):
@@ -108,7 +110,7 @@ def _tree_bytes(root: Path) -> int:
 def _temp_bytes(state_root: Path) -> int:
     return sum(
         _tree_bytes(state_root / sub)
-        for sub in ("active-slice", "stage", "split-work", "part-work")
+        for sub in ("active-slice", "stage", "presplit", "split-work", "part-work", "local-tmp-slice")
     )
 
 
@@ -330,6 +332,9 @@ def _cleanup_book_temps(state_root: Path, doc_key: str) -> None:
             shutil.rmtree(target, ignore_errors=True)
     staged = state_root / "stage" / f"{doc_key}.pdf"
     staged.unlink(missing_ok=True)
+    presplit = state_root / "presplit" / f"{doc_key}.pdf"
+    presplit.unlink(missing_ok=True)
+    (state_root / "routing-audit" / f"{doc_key}.json").unlink(missing_ok=True)
 
 
 def _cleanup_failed_book_binaries(state_root: Path, doc_key: str) -> None:
@@ -339,6 +344,8 @@ def _cleanup_failed_book_binaries(state_root: Path, doc_key: str) -> None:
         shutil.rmtree(split_target, ignore_errors=True)
     staged = state_root / "stage" / f"{doc_key}.pdf"
     staged.unlink(missing_ok=True)
+    presplit = state_root / "presplit" / f"{doc_key}.pdf"
+    presplit.unlink(missing_ok=True)
 
     part_work_doc = state_root / "part-work" / doc_key
     if part_work_doc.exists() and not part_work_doc.is_symlink():
@@ -532,6 +539,9 @@ def _build_slice_prompt(
     md_dir: Path,
     render_manifest: Path,
     scaffolds: list[dict[str, Any]],
+    *,
+    part_dir: Path | None = None,
+    page_ids: list[int] | None = None,
 ) -> str:
     template = (SCRIPT_DIR / "ade_prompt_vision.txt").read_text(encoding="utf-8")
     is_contiguous = bool(source_pages) and source_pages == list(range(min(source_pages), max(source_pages) + 1))
@@ -552,7 +562,28 @@ def _build_slice_prompt(
     for k, v in replacements.items():
         template = template.replace(k, v)
     scaf_block = "\n\n".join(format_scaffold_for_prompt(s) for s in scaffolds)
-    prompt = f"{template}\n\n{scaf_block}\n"
+    hints_block = ""
+    if part_dir is not None and page_ids:
+        hint_parts: list[str] = []
+        for pid in page_ids:
+            hpath = part_dir / "hybrid_hints" / f"page_{pid}.hint.json"
+            if hpath.is_file():
+                try:
+                    hdata = json.loads(hpath.read_text(encoding="utf-8"))
+                    blocks_preview = "\n".join(
+                        f"- box={b.get('box')}: {b.get('text', '')[:300]}"
+                        for b in (hdata.get("text_blocks") or [])[:25]
+                    )
+                    hint_parts.append(
+                        f"HYBRID TRUE-PDF NATIVE TEXT HINT (page_id={pid}, digital text; first 25 blocks, each cut "
+                        f"at 300 characters, so still transcribe the full page from the image; "
+                        f"keep text verbatim and focus Vision on rich <:: [ILLUSTRATION|PHOTOGRAPH] ... : figure ::> descriptions):\n{blocks_preview}"
+                    )
+                except Exception:
+                    pass
+        if hint_parts:
+            hints_block = "\n\n" + "\n\n".join(hint_parts)
+    prompt = f"{template}\n\n{scaf_block}{hints_block}\n"
     if len(prompt.encode("utf-8")) > CONTEXT_PROMPT_BYTES:
         prompt = prompt.encode("utf-8")[: CONTEXT_PROMPT_BYTES - 128].decode("utf-8", errors="ignore") + "\n"
     return prompt
@@ -769,6 +800,22 @@ def _finalize_book(
         return False, None, None, err
 
 
+def _presplit_source(pdf: Path, state_root: Path, doc_key: str) -> tuple[Path, dict[str, Any]]:
+    """Split 2-up spreads onto a private copy. Returns the PDF to process and, when split, its metadata."""
+    dst = state_root / "presplit" / f"{doc_key}.pdf"
+    res = pdf_preprocessors.presplit_2up_spreads(pdf, dst)
+    if not res["split_performed"]:
+        return pdf, {}
+    return dst, {
+        "orig_source": str(pdf),
+        "presplit_source": str(dst),
+        "orig_pages": int(res["orig_pages"]),
+        "spread_pages": int(res["spread_pages"]),
+        "split_direction": res["direction"],
+        "new_pages": int(res["new_pages"]),
+    }
+
+
 def cmd_plan(args: argparse.Namespace) -> int:
     state_root = Path(args.state_root).expanduser().resolve()
     output_dir = Path(args.output_dir).expanduser().resolve()
@@ -799,7 +846,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
         for d in docs_map.values():
             if not isinstance(d, dict):
                 continue
-            src_k = d.get("source")
+            src_k = d.get("orig_source") or d.get("source")
             sha_k = d.get("source_sha256")
             b_k = d.get("source_bytes")
             m_k = d.get("source_mtime_ns")
@@ -861,9 +908,53 @@ def cmd_plan(args: argparse.Namespace) -> int:
             doc_key = f"{safe_slug(pdf.stem, 32)}-{digest[:12]}"
             order_keys.append(doc_key)
             existing = docs_map.get(doc_key) or {}
-            done = _verified_book_complete(existing, digest, pages, output_dir=output_dir)
-            n_parts = 1 if pages <= args.max_pages_per_part else math.ceil(pages / args.max_pages_per_part)
             prev_status = existing.get("status")
+            has_progress = bool(existing.get("parts"))
+            no_presplit = getattr(args, "no_presplit", False)
+            was_split = bool(existing.get("presplit_source"))
+            if was_split and no_presplit and not has_progress and not args.dry_run:
+                existing = {k: v for k, v in existing.items() if k not in SPLIT_META_KEYS}
+                was_split = False
+                pages = inspect_pdf_page_count(pdf)
+            if was_split:
+                pages = int(existing["source_pages"])
+            done = _verified_book_complete(existing, digest, pages, output_dir=output_dir)
+            to_process = not (args.dry_run or done or (prev_status == "failed" and not args.retry_failed))
+            effective_pdf = pdf
+            split_meta: dict[str, Any] = {}
+            # A book already in progress keeps the page numbering it started with: splitting it now would
+            # mix finished pages of the old numbering with new ones.
+            if was_split and Path(existing["presplit_source"]).is_file():
+                effective_pdf = Path(existing["presplit_source"])
+            elif to_process and (was_split or not (has_progress or no_presplit)):
+                try:
+                    effective_pdf, split_meta = _presplit_source(pdf, state_root, doc_key)
+                except Exception as exc:
+                    # OCR on an unsplit spread mixes the two facing pages, so this book stops here.
+                    unreadable += 1
+                    err = f"2-up presplit failed: {exc}"[:300]
+                    docs_map[doc_key] = {
+                        **existing,
+                        "doc_key": doc_key,
+                        "source": str(pdf),
+                        "source_basename": pdf.name,
+                        "output_dir": str(output_dir),
+                        "status": "failed",
+                        "error": err,
+                        "updated_at": time.time(),
+                    }
+                    plan_items.append({"file": str(pdf), "status": "presplit_failed", "error": err})
+                    continue
+                if split_meta:
+                    pages = int(split_meta.pop("new_pages"))
+            triage_info = existing.get("triage") or {}
+            if to_process and not triage_info:
+                try:
+                    triage_info = pdf_preprocessors.triage_pdf(effective_pdf, filename_hint=pdf.name)
+                except Exception as exc:
+                    # Triage only picks the Tier 1 language; without it the book skips Tier 1.
+                    print(f"WARN triage failed for {pdf.name}: {exc}", file=sys.stderr)
+            n_parts = 1 if pages <= args.max_pages_per_part else math.ceil(pages / args.max_pages_per_part)
             existing_out_raw = existing.get("output_dir") or fallback_out_raw
             same_out_dir = bool(existing_out_raw and Path(str(existing_out_raw)).resolve() == out_dir_resolved)
 
@@ -884,8 +975,9 @@ def cmd_plan(args: argparse.Namespace) -> int:
                     new_status = "running" if (prev_status == "running" and same_out_dir) else "pending"
                     updated_doc = {
                         **existing,
+                        **split_meta,
                         "doc_key": doc_key,
-                        "source": str(pdf),
+                        "source": str(effective_pdf),
                         "source_basename": pdf.name,
                         "source_sha256": digest,
                         "source_bytes": size_b,
@@ -896,6 +988,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
                         "status": new_status,
                         "updated_at": time.time(),
                     }
+                    updated_doc["triage"] = triage_info
                     if not same_out_dir:
                         updated_doc.pop("final_output", None)
                         updated_doc.pop("final_md", None)
@@ -1023,14 +1116,19 @@ def cmd_repair(args: argparse.Namespace) -> int:
         _emit_json({"error": ro_err}, args.json_out)
         return 1
 
+    # A book converted from split spreads has more pages than its source PDF; compare it with the same split.
+    needs_split = sum(output_page_count(p) for p in json_paths) > inspect_pdf_page_count(source_pdf)
+
     if args.dry_run:
-        pdf_doc = fitz.open(source_pdf)
-        try:
-            total_pages = int(pdf_doc.page_count)
-            existing_by_pid = load_existing_pages(json_paths, total_pages, pdf_doc)
-            audit = audit_existing_pages(existing_by_pid, pdf_doc, total_pages)
-        finally:
-            pdf_doc.close()
+        with tempfile.TemporaryDirectory(prefix="pdf-repair-dry-") as tmp:
+            audit_pdf = _presplit_source(source_pdf, Path(tmp), "dry-run")[0] if needs_split else source_pdf
+            pdf_doc = fitz.open(audit_pdf)
+            try:
+                total_pages = int(pdf_doc.page_count)
+                existing_by_pid = load_existing_pages(json_paths, total_pages, pdf_doc)
+                audit = audit_existing_pages(existing_by_pid, pdf_doc, total_pages)
+            finally:
+                pdf_doc.close()
         defects_1b = sorted(audit["defects_by_page_1based"].keys())
         sample = [
             {"page": p1, "reason": audit["defects_by_page_1based"][p1]}
@@ -1076,6 +1174,13 @@ def cmd_repair(args: argparse.Namespace) -> int:
                 digest = sha256_file(source_pdf)
                 doc_key = f"{safe_slug(source_pdf.stem, 32)}-{digest[:12]}"
                 work_source = source_pdf
+
+            split_meta: dict[str, Any] = {}
+            if needs_split:
+                work_source, split_meta = _presplit_source(work_source, state_root, doc_key)
+                split_meta.pop("new_pages", None)
+                if split_meta:
+                    split_meta["orig_source"] = str(source_pdf)
 
             pdf_doc = fitz.open(work_source)
             try:
@@ -1165,8 +1270,9 @@ def cmd_repair(args: argparse.Namespace) -> int:
                 "stage_local": bool(args.stage_local),
             }
             state["documents"][doc_key] = {
+                **split_meta,
                 "doc_key": doc_key,
-                "source": str(source_pdf),
+                "source": str(work_source if split_meta else source_pdf),
                 "source_basename": source_pdf.name,
                 "source_sha256": digest,
                 "source_bytes": size_b,
@@ -1223,6 +1329,38 @@ def _load_part_resume(resume_path: Path, part_pages: int) -> dict[str, Any]:
     }
 
 
+def _tier1_usable(triage: dict[str, Any], *, lang_given: bool = False) -> bool:
+    """Tier 1 needs its runtime and a known language: the wrong OCR model returns plausible garbage."""
+    from lib import local_tier_runner
+
+    return local_tier_runner.LLAMA_SERVER_BIN.is_file() and (lang_given or bool(triage.get("lang_known")))
+
+
+def cmd_local_pass(args: argparse.Namespace) -> int:
+    """Run Tier-0 (PyMuPDF Native) + Tier-1 (Local Dual-Xiaomi Q8_0) pre-promotion with 0% Gemini quota."""
+    from lib import local_tier_runner
+
+    pdf_path = Path(args.file).expanduser().resolve()
+    out_dir = Path(args.output_dir).expanduser().resolve()
+    state_root = Path(args.state_root).expanduser().resolve()
+    triage = pdf_preprocessors.triage_pdf(pdf_path, filename_hint=pdf_path.name)
+    enable_t1 = (not args.tier0_only) and _tier1_usable(triage, lang_given=bool(args.lang))
+    res = local_tier_runner.run_local_pass(
+        pdf_path,
+        out_dir,
+        state_root,
+        dominant_lang=str(args.lang or triage.get("dominant_lang") or "zh"),
+        is_handwritten=bool(triage.get("is_handwritten")),
+        max_local_pages=int(args.max_local_pages),
+        enable_tier1=enable_t1,
+        max_pages_per_part=int(args.max_pages_per_part),
+    )
+    res["triage"] = triage
+    res["tier1_enabled"] = enable_t1
+    _emit_json(res, args.json_out, indent=None)
+    return 0
+
+
 def cmd_next_slice(args: argparse.Namespace) -> int:
     try:
         import fitz  # type: ignore[import-not-found]
@@ -1233,6 +1371,36 @@ def cmd_next_slice(args: argparse.Namespace) -> int:
     state_root.mkdir(mode=0o700, parents=True, exist_ok=True)
     lock_path = state_root / ".batch.lock"
     state_path = state_root / STATE_FILENAME
+
+    # v4.2 automatic lock-safe local pre-promotion BEFORE acquiring next-slice's .batch.lock
+    if not getattr(args, "no_local_ocr", False) and os.environ.get("PDF_HYBRID_LOCAL", "1") != "0":
+        try:
+            pre_state = _load_state(state_path)
+            pre_docs = pre_state.get("documents") or {}
+            for dk in pre_state.get("order_keys") or list(pre_docs.keys()):
+                ent = pre_docs.get(dk)
+                if isinstance(ent, dict) and ent.get("status") in {"pending", "running"}:
+                    if not ent.get("local_pass_done") and not ent.get("repair_mode"):
+                        from lib import local_tier_runner
+                        triage = ent.get("triage") or {}
+                        enable_t1 = _tier1_usable(triage)
+                        cap = int(os.environ.get("PDF_NEXT_SLICE_LOCAL_CAP", "0"))
+                        local_tier_runner.run_local_pass(
+                            Path(str(ent["source"])),
+                            Path(str(ent.get("output_dir") or pre_state.get("output_dir") or ".")),
+                            state_root,
+                            dominant_lang=str(triage.get("dominant_lang") or "zh"),
+                            is_handwritten=bool(triage.get("is_handwritten")),
+                            max_local_pages=cap,
+                            enable_tier1=enable_t1,
+                            max_pages_per_part=int((pre_state.get("options") or {}).get("max_pages_per_part") or DEFAULT_MAX_PAGES_PER_PART),
+                            skip_plan=True,
+                            target_doc_key=dk,
+                        )
+                    break
+        except Exception as exc:
+            # Tier 2 can still do every page, so the book goes on without the local pass.
+            print(f"WARN local pass stopped, remaining pages go to Tier 2: {exc}", file=sys.stderr)
 
     with lock_path.open("a+") as lk:
         fcntl.flock(lk.fileno(), fcntl.LOCK_EX)
@@ -1496,7 +1664,8 @@ def cmd_next_slice(args: argparse.Namespace) -> int:
 
             prompt_path = active_slice / "prompt.txt"
             prompt_text = _build_slice_prompt(
-                slice_id, source_pages, png_dir, md_dir, render_manifest_path, slice_scaffolds
+                slice_id, source_pages, png_dir, md_dir, render_manifest_path, slice_scaffolds,
+                part_dir=part_dir, page_ids=chosen_pids,
             )
             _write_text_atomic(prompt_path, prompt_text)
 
@@ -1819,6 +1988,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_plan.add_argument("--export-v2", action="store_true", help=argparse.SUPPRESS)
     p_plan.add_argument("--all-neon", action="store_true")
     p_plan.add_argument("--allow-fast-routing", action="store_true", help="Opt-in fast_vision routing on simple digital text pages")
+    p_plan.add_argument("--no-presplit", action="store_true", help="Disable automatic 2-up spread splitting during plan")
     p_plan.add_argument("--soft-policy", choices=("allow-with-warning", "reject"), default="allow-with-warning")
     p_plan.add_argument("--retry-failed", action="store_true")
     p_plan.add_argument("--stage-local", action="store_true")
@@ -1841,6 +2011,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_next.add_argument("--state-root", default=DEFAULT_STATE_ROOT)
     p_next.add_argument("--all-neon", action="store_true")
     p_next.add_argument("--allow-fast-routing", action="store_true")
+    p_next.add_argument("--no-local-ocr", action="store_true", help="Skip automatic Tier-0/Tier-1 local pre-promotion before slice dispatch")
     p_next.add_argument("--max-pages", type=int, default=0)
     p_next.add_argument("--max-books", type=int, default=0)
     p_next.add_argument("--pages-done-this-run", type=int, default=0)
@@ -1866,6 +2037,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_fail.add_argument("--reason", required=True)
     p_fail.add_argument("--purge", action="store_true", help="Also delete preserved part-work progress for this book")
     p_fail.add_argument("--json-out", type=Path, default=None)
+
+    p_local = sub.add_parser("local-pass", help="Run Tier-0 PyMuPDF + Tier-1 Local Dual-Xiaomi OCR pre-promotion (0% cloud quota)")
+    p_local.add_argument("--file", required=True, type=Path)
+    p_local.add_argument("--output-dir", required=True, type=Path)
+    p_local.add_argument("--state-root", default=DEFAULT_STATE_ROOT)
+    p_local.add_argument("--max-local-pages", type=int, default=50, help="Pages to check locally per tick (0 = all)")
+    p_local.add_argument("--max-pages-per-part", type=int, default=DEFAULT_MAX_PAGES_PER_PART)
+    p_local.add_argument("--lang", choices=("zh", "vi", "en"), default=None, help="Override auto-detected language")
+    p_local.add_argument("--tier0-only", action="store_true", help="Run only Tier-0 PyMuPDF Native without llama-server")
+    p_local.add_argument("--json-out", type=Path, default=None)
 
     p_st = sub.add_parser("status", help="Show batch progress, fast/heavy routing counts, temp disk usage, and HEALTH verdict")
     p_st.add_argument("--state-root", default=DEFAULT_STATE_ROOT)
@@ -1896,6 +2077,8 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "plan":
         return cmd_plan(args)
+    if args.command == "local-pass":
+        return cmd_local_pass(args)
     if args.command == "repair":
         return cmd_repair(args)
     if args.command == "next-slice":

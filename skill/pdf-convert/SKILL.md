@@ -3,7 +3,8 @@ name: pdf-convert
 description: >-
   Convert PDFs (especially scanned books, complex tables, diagrams, and Vietnamese/CJK layouts)
   to LandingAI-grade Visually Grounded Markdown and ADE JSON with normalized block, table-cell,
-  and line-level bounding boxes using Antigravity's native Google AI Pro/Ultra quota pool.
+  and line-level bounding boxes. Digital pages are read locally for free; hard pages go to Gemini
+  vision through Antigravity (`agy`), which other agents call headless.
   Use when OCR-ing a PDF, converting a large 800+ page book or 50-100 book folder with dynamic
   model routing, or checking/resuming a pdf-convert batch. Not for plain TXT/DOCX/EPUB format
   conversion without coordinate grounding (use convert-doc) or editing Office files (use officecli).
@@ -12,23 +13,63 @@ when_to_use: >-
   visually grounded Markdown or LandingAI-style ADE JSON with bounding boxes, extract complex
   tables/horoscope grids/diagrams with coordinates, or check/resume a pdf-convert batch.
 compatibility: >-
-  Linux (x86_64/arm64) inside interactive Antigravity (`agy`). Requires Python 3.10+ venv
-  ($HOME/.claude/skills/.venv/bin/python3) with scripts/requirements.txt installed (PyMuPDF,
-  OpenCV, RapidOCR, Pillow, pypdf). Zero external API keys or Vertex AI calls.
+  Linux (x86_64/arm64) or macOS. Runs inside Antigravity (`agy`) or from any other agent that can call
+  `agy -p`. Requires Python 3.10+ venv ($HOME/.claude/skills/.venv/bin/python3) with PyMuPDF, OpenCV,
+  Pillow and pypdf. Local OCR (Tier 1) is optional. Zero external API keys or Vertex AI calls.
 metadata:
-  version: "4.1.0"
+  version: "4.2.0"
   landingai_standard: "dpt-3 / OpenAPI v1.1.0"
   landingai_checked: "2026-11-29"
 ---
 
-# PDF Convert v4.1 — Agy-Native Dynamic Routing & LandingAI Gen2 ADE Pipeline
+# PDF Convert v4.2 — 3-Tier Hybrid Routing & LandingAI Gen2 ADE Pipeline
 
 Convert single PDFs, massive 800+ page books, or entire folders of 50–100 PDFs into verbatim,
 visually grounded Markdown (`<book>.md`) and **LandingAI's latest Gen2 (`dpt-3` / OpenAPI v1.1.0)
 hierarchical ADE JSON** (`<book>.json`, plus `<book>.provenance.json` and optional `--export-v1`
-legacy flat sidecar). Runs **100% inside interactive `agy` on your Google AI Pro / AI Ultra quota
-pool** — zero external APIs, zero Vertex AI, zero hardcoded model IDs, and `O(1)` temporary
-RAM/disk hygiene.
+legacy flat sidecar). Pages that need a cloud model use **only `agy` on your Google AI Pro / AI Ultra
+quota pool** — zero external APIs, zero Vertex AI, zero hardcoded model IDs in the pipeline, and `O(1)`
+temporary RAM/disk hygiene.
+
+## Which agent is running this
+
+- **Inside `agy`:** follow the Workflow section.
+- **Any other agent (Claude Code, Codex, pi, OpenCode, Hermes, a cron job):** never transcribe pages with
+  your own model. Run the free local pass, then hand the remaining pages to the unmodified `agy` as one
+  whole headless task, with every flag before `-p`:
+  ```bash
+  # 1. Free: 2-up split, triage, Tier 0 (and Tier 1 where installed)
+  $HOME/.claude/skills/.venv/bin/python3 <skill-dir>/scripts/agy_batch_cli.py local-pass \
+    --file "<book.pdf>" --output-dir "<out>" --state-root "<state>" --max-local-pages 0
+  # 2. Only when step 1 returned "needs_neon"
+  agy --model gemini-4-neon-medium --print-timeout 65m --dangerously-skip-permissions --sandbox \
+    --add-dir "<out>" --add-dir "<state>" --add-dir "<folder of book.pdf>" \
+    -p '/pdf-convert --file "<book.pdf>" --output "<out>" --state-root "<state>" --max-pages 20'
+  # 3. Repeat step 2 until this prints "HEALTH: DONE"
+  $HOME/.claude/skills/.venv/bin/python3 <skill-dir>/scripts/agy_batch_cli.py status --state-root "<state>"
+  ```
+  Step 1 returns `book_complete` (finished, no cloud call), `needs_neon`, `partial_cap` (run it again) or
+  `yielded_for_render` (the machine is rendering video; try again later). Use absolute paths and a separate
+  `<state>` folder per job, outside `<out>`. Step 2 takes minutes, so run it in the background, one at a time.
+
+## Three tiers
+
+Every page goes to the cheapest tier that can read it, and all tiers pass the same `step2.75_qa_sweep.py` gate:
+
+1. **Tier 0, PyMuPDF native text (no model):** born-digital pages with single-column text and digital tables.
+   Hidden OCR text on a scan (one image covering 70% or more of the page) is never trusted. Pages with
+   columns, vertical or rotated text, or irregular tables go to Tier 2. Pages with figures also go there,
+   with their digital text attached as `hybrid_hints`.
+2. **Tier 1, local OCR (optional, no cloud quota):** Xiaomi-OCR-0 for Chinese, Xiaomi-OCR-0-vi for Vietnamese
+   and English, one `llama-server` at a time. It is on only when `~/.local/share/pdf-local-ocr/` exists, and
+   only for sharp prose scans in a known language (`local-pass --lang zh|vi|en` sets it). Tables, figures,
+   blurred pages, repetition loops, damaged diacritics and QA failures go to Tier 2.
+   - `scripts/install_local_ocr_models.sh` downloads about 1.8 GB of third-party binaries and weights. Run it
+     only on a machine whose owner asked for local OCR there; without it everything else works the same.
+   - Xiaomi-OCR-0-vi is licensed CC-BY-NC-4.0 (non-commercial). For commercial work set `PDF_COMMERCIAL_VI=1`,
+     which uses HunyuanOCR for Vietnamese (install with `--with-hunyuan`).
+   - `lib/render_guard.py` unloads the model while a video render or other heavy work is running.
+3. **Tier 2, Gemini vision in `agy`:** everything else, following the Workflow section.
 
 ## Activation boundary
 
@@ -60,11 +101,13 @@ Accept all requests under one `/pdf-convert` surface:
 | `--all-neon` (`--heavy-only`) | `true` (recommended) | Prioritize `Gemini 4 Neon (Medium)` on every page (recommended for scans, tables, diagrams, Huyền Học books); use `--allow-fast-routing` to opt into `fast_vision` on simple digital prose |
 | `--export-v1` | `false` | Also emit legacy Gen1 flat `<book>.ade_v1.json` sidecar (default `<book>.json` is already latest LandingAI Gen2 `dpt-3` / OpenAPI v1.1.0) |
 | `--dry-run` / `--status` / `--retry-failed` | — | Preview plan (0 quota), print live `HEALTH:` & temp MB, or retry failed PDFs |
+| `--no-presplit` | `false` | Keep landscape pages whole (`plan` splits 2-up spreads by default). Use it for a scanned landscape document that is not a two-page spread |
+| `--no-local-ocr` | `false` | `next-slice` only: skip Tier 0 and Tier 1 and send every page to Gemini vision |
 | `--no-swarm` | `false` | Use `run_workflow` (`agy_pdf_workflow.py`) instead of exact-effort micro-workers |
 
 ## Authority and safety boundaries
 
-- **100% interactive `agy` quota pool only:** Never call Vertex AI, Gemini external APIs,
+- **`agy` quota pool only for cloud calls:** Never call Vertex AI, Gemini external APIs,
   LandingAI APIs, or read Google OAuth/key files during conversion. Never use `gemini -p`.
   Headless `agy -p "/pdf-convert ..."` is allowed since the owner's rule of 2026-12-02
   (Antigravity Terms section 6) when the owner assigns the job, e.g. Hermes supervising it:
@@ -75,20 +118,22 @@ Accept all requests under one `/pdf-convert` surface:
 - **Dynamic live model discovery (zero hardcoded model IDs):** Always discover available `agy`
   models and live `quota_remaining` at session start via `swarm(action="models", all=True)`
   (explicitly authorized by this skill) and resolve roles through `scripts/lib/model_selector.py`.
-- **100% Pure Gemini Vision OCR (zero external OCR tools):** Never run `RapidOCR` or weak external
-  OCR engines during `/pdf-convert` conversion, QA, or repair. OpenCV (`lib/cv_grounding.py`,
+- **No weak OCR engines:** Never run `RapidOCR`, Tesseract or a Docling text dump during `/pdf-convert`
+  conversion, QA, or repair. Only Tier 0 and Tier 1 above may promote a page without Gemini. OpenCV (`lib/cv_grounding.py`,
   `use_ocr=False`) computes **pure geometric pixel coordinates** (ruled table grids, merged cells,
   diagonal overlays, visual blobs, horizontal ink-band boxes) without injecting noisy OCR text hints;
-  Gemini Vision transcribes 100% of text, Vietnamese/Hán-Nôm diacritics, tables, and diagrams directly
-  from crisp 250-DPI PNGs.
+  on Tier 2 pages Gemini Vision transcribes 100% of text, Vietnamese/Hán-Nôm diacritics, tables, and
+  diagrams directly from crisp 250-DPI PNGs.
 - **Mandatory pre-OCR vertical split for 2-page spread scans (`scan gộp 2 trang` / 2-up spreads):**
   Never run Vision OCR directly on an unsplit 2-page spread (prevents Gemini Neon from cross-reading
-  left/right facing pages or columns). Before `plan`/`next-slice`, inspect post-rotation page aspect
-  ratios on a staged local copy (never mutating the original source PDF): losslessly split every
-  2-up spread page (`width > height` facing pages) vertically along the center gutter into two single
-  pages in true reading order (**Left → Right** for LTR horizontal Vietnamese/English/modern CJK;
-  **Right → Left** for vertical RTL `豎排` Traditional Chinese/Hán-Nôm), while keeping single-page
-  portrait covers/inserts unsplit.
+  left/right facing pages or columns). `plan` and `local-pass` do this on a private copy, never on the
+  original PDF: every page with `width > 1.2 × height` is split losslessly along the center gutter in
+  true reading order (**Left → Right** for LTR horizontal Vietnamese/English/modern CJK; **Right → Left**
+  for vertical RTL `豎排` Traditional Chinese/Hán-Nôm), and portrait covers/inserts stay whole.
+  Born-digital landscape pages whose text crosses the center (slides, wide tables) are not split.
+  Check `split_direction`, `orig_pages` and `source_pages` in `batch-state.json` and look at one split
+  spread before OCR. A failed split marks the book `failed` (`--retry-failed` tries again); a book that
+  was already in progress keeps its page numbering. The output has one page per split page.
 - **Neon-first prioritization & empirically verified effort defaults (Google `thinking_level` + OmniDocBench + 2026-11-29 5-page benchmark):**
   - **Primary (`heavy_vision` — default for all scanned, tabular, diagram, and Huyền Học pages):**
     **`Gemini 4 Neon (Medium)`** (`medium` effort) — matches `Neon High` verbatim on 12-palace Tử Vi
@@ -126,6 +171,8 @@ skill directory.
    Run `agy_batch_cli.py plan` (without `--dry-run`, forwarding `--max-pages-per-part`,
    `--order`, `--recursive`, `--export-v1`, `--all-neon`, `--retry-failed`). Corrupt/unreadable
    PDFs are isolated automatically; already-verified books (`100%` exact page parity) are skipped.
+   On a machine with Tier 1, run `local-pass` (see above) until it stops returning `partial_cap` before
+   step 3, because local OCR takes about 25 s per page on a CPU.
 2b. **Surgical Page-Level Repair Mode (`--repair <existing.json>`):**
    When repairing an existing incomplete/broken JSON (Gen1 0-based/1-based, multi-part `[phần 1-N]`,
    or Gen2 `structure`), initialize repair instead of `plan`:
@@ -148,7 +195,8 @@ skill directory.
 4. **Process homogeneous slices sequentially with `O(1)` cleanup:**
    - **Default Engine (Recycled Micro-Workers — exact discovered model + effort):**
      Loop until `next-slice` returns `status: "done"` or `"limit_reached"`:
-     a. Call `agy_batch_cli.py next-slice --state-root "<state-root>" [--max-pages N] [--max-books N] --pages-done-this-run K --books-done-this-run B`.
+     a. The first `next-slice` of a book runs the local pass itself and then returns only the pages left.
+        Call `agy_batch_cli.py next-slice --state-root "<state-root>" [--max-pages N] [--max-books N] --pages-done-this-run K --books-done-this-run B`.
         It renders ONLY `1–4` homogeneous pages (`150 DPI` for clean `pdf_native` prose, `250 DPI`
         for scans/tables), runs `cv_grounding.py` + `lib/page_router.py`, and outputs `role`,
         `prompt_path`, `render_manifest`, `png_paths`, and `md_dir`.

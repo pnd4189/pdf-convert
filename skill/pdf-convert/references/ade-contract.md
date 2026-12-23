@@ -1,7 +1,7 @@
 # ADE Contract & LandingAI Schema Reference
 
 This reference defines the exact Markdown, ontology, coordinate, and JSON contracts used by
-`/pdf-convert` v4.1.0, calibrated directly against **LandingAI ADE Gen2 (`dpt-3` / `/v2/parse`
+`/pdf-convert` v4.2.0, calibrated directly against **LandingAI ADE Gen2 (`dpt-3` / `/v2/parse`
 OpenAPI v1.1.0)** and live `dpt-2`, `dpt-3-pro`, and `dpt-3-verity` outputs.
 
 ## 0. LandingAI Version Baseline & Monthly Check

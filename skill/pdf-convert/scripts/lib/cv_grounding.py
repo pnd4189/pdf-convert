@@ -111,6 +111,13 @@ def _extract_native_pdf_lines(
 
     if total_chars < 30:
         return [], []
+    # Full-Page Scan Image Guard (v4.2): never trust hidden OCR text overlaid on a full-page scan image.
+    p_area = max(1.0, width * height)
+    for info in image_infos:
+        bb = info.get("bbox")
+        if bb and len(bb) == 4:
+            if max(0.0, bb[2] - bb[0]) * max(0.0, bb[3] - bb[1]) / p_area >= 0.70:
+                return [], []
     # Reject corrupt glyph-mapped / TCVN3 embedded PDF text layers so Gemini Vision reads clean pixels.
     if any(is_corrupt_pdf_text_layer("\n".join(ln["text"] for ln in lines))):
         return [], []
