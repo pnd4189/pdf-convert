@@ -304,6 +304,14 @@ def test_tier0_only_keeps_tier1_off_for_the_whole_book(tmp_path: Path, capsys, m
     assert job["status"] == "slice" and job["part_completed_before"] == 0
 
 
+def test_tier0_only_pass_does_not_wait_for_a_render(tmp_path: Path, capsys, monkeypatch):
+    monkeypatch.setattr(render_guard, "should_yield", lambda **_: (True, "render active"))
+    pdf = _digital_book(tmp_path / "book.pdf", 2)
+    rc, out = _run(["local-pass", "--file", str(pdf), "--output-dir", str(tmp_path / "out"),
+                    "--state-root", str(tmp_path / "state"), "--tier0-only", "--max-local-pages", "0"], capsys)
+    assert rc == 0 and out["status"] == "book_complete"
+
+
 def test_guard_only_targets_llama_servers_of_this_skill(monkeypatch):
     own = f"{render_guard.LOCAL_OCR_ROOT}/bin/llama-b13597/llama-server -m x.gguf"
     listing = f"  PID COMMAND ARGS\n  101 llama-server {own}\n  102 llama-server /opt/other/llama-server -m y.gguf\n"

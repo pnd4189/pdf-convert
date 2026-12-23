@@ -1026,7 +1026,8 @@ def run_local_pass(
                                 break
 
                             # Auto-Yield guard check BEFORE every page!
-                            y_now, y_msg = render_guard.should_yield(stop_llama_cb=slot.close)
+                            # Copying a digital text layer is light work; only the local OCR model has to make way for a render.
+                            y_now, y_msg = render_guard.should_yield(stop_llama_cb=slot.close) if tier1_on else (False, "")
                             if y_now:
                                 yielded = True
                                 yield_reason = y_msg
