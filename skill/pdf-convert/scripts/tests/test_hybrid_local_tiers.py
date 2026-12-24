@@ -354,6 +354,12 @@ def test_grid_with_an_empty_outer_row_goes_to_the_vision_model():
     assert build(table([*body, ["", None, ""]]), 0, 0, 595, 842)[0] is None
 
 
+def test_shuffled_line_pieces_are_read_left_to_right():
+    """Some PDFs store one printed line as several pieces, last piece first."""
+    pieces = [((100, 10, 160, 22), "third"), ((10, 10, 60, 22), "first"), ((60, 11, 100, 23), "second"), ((10, 30, 60, 42), "next line"), ((300, 30, 360, 42), "far column")]
+    assert local_tier_runner._visual_lines(pieces) == ["firstsecondthird", "next line", "far column"]
+
+
 def test_guard_only_targets_llama_servers_of_this_skill(monkeypatch):
     own = f"{render_guard.LOCAL_OCR_ROOT}/bin/llama-b13597/llama-server -m x.gguf"
     listing = f"  PID COMMAND ARGS\n  101 llama-server {own}\n  102 llama-server /opt/other/llama-server -m y.gguf\n"

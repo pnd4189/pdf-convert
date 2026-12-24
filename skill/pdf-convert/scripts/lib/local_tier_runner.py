@@ -349,6 +349,30 @@ def _escape_html_cell(val: Any) -> str:
     return "<br>".join(lines)
 
 
+def _visual_lines(pieces: list[tuple[tuple[float, float, float, float], str]]) -> list[str]:
+    """Text of one block in reading order: a PDF may store one printed line as several pieces, in any order."""
+    rows: list[list[tuple[tuple[float, float, float, float], str]]] = []
+    for box, text in sorted(pieces, key=lambda p: (p[0][1] + p[0][3]) / 2):
+        if rows:
+            top, bottom = min(b[1] for b, _ in rows[-1]), max(b[3] for b, _ in rows[-1])
+            if min(bottom, box[3]) - max(top, box[1]) > 0.6 * min(bottom - top, box[3] - box[1]):
+                rows[-1].append((box, text))
+                continue
+        rows.append([(box, text)])
+    out: list[str] = []
+    for row in rows:
+        row.sort(key=lambda p: p[0][0])
+        prev = None
+        for box, text in row:
+            height = box[3] - box[1]
+            if prev is None or box[0] - prev > 2 * height:
+                out.append(text)
+            else:
+                out[-1] += (" " if box[0] - prev > 0.25 * height else "") + text
+            prev = box[2]
+    return out
+
+
 def _squash(text: str) -> str:
     return re.sub(r"\s", "", text)
 
@@ -498,8 +522,8 @@ def build_tier0_ade_markdown(
     for blk in pdict.get("blocks", []):
         if blk.get("type") != 0:
             continue
-        lines_txt: list[str] = []
         blk_sizes: list[float] = []
+        pieces: list[tuple[tuple[float, float, float, float], str]] = []
         for ln in blk.get("lines", []):
             lt = "".join(sp.get("text", "") for sp in ln.get("spans", [])).strip()
             if not lt:
@@ -507,12 +531,13 @@ def build_tier0_ade_markdown(
             # Blocks are ordered top to bottom below, which is wrong for vertical CJK or rotated text.
             if ln.get("wmode") == 1 or abs(ln.get("dir", (1.0, 0.0))[1]) > 0.02:
                 return None, "vertical_or_rotated_text"
-            lines_txt.append(lt)
+            pieces.append((tuple(ln["bbox"]), lt))
             for sp in ln.get("spans", []):
                 if (sp.get("text") or "").strip() and sp.get("size"):
                     sz = float(sp["size"])
                     blk_sizes.append(sz)
                     all_sizes.append(sz)
+        lines_txt = _visual_lines(pieces)
         if not lines_txt:
             continue
         bx = blk.get("bbox")
