@@ -68,6 +68,13 @@ LandingAI ADE extraction contract:
      or Phi Tinh colored arrows), emit BOTH the HTML `<table>` (for every cell's
      text) AND the `<:: [DIAGRAM] ... : figure ::>` block (for the overlaid
      geometry and exact connected vertices/palaces).
+     Describe EVERY arrow and connector on its own, never as "several arrows":
+     start palace -> end palace (branch plus palace name or stem as printed),
+     the star it reaches, the mark beside it (Lộc/Quyền/Khoa/Kỵ or A/B/C/D),
+     color and solid/dashed. Also name the palace of every mark or arrow
+     printed outside the frame. A short arrow at a corner of the center block
+     belongs to the corner palace (Tỵ, Thân, Dần, Hợi), not to its neighbor.
+     Say so when a direction or mark is unreadable; never guess it.
    * **Attestation** (corporate stamps, official red seals, handwritten
      signatures): emit `<a id='N-K' box='[...]'></a>` followed by
      `<:: attestation: <stamp/signature> Status: <stamped and signed / signed> Readable Text: <exact visible seal/tax-code/company text> : attestation ::>`.

@@ -475,6 +475,28 @@ def _align_html_rows_to_lines(
     return edges if all(edges[i] < edges[i + 1] for i in range(n_rows)) else None
 
 
+def _palace_edges(
+    parser: "_TableGridParser", table_box: list[float] | None, resolved_box: list[float] | None, png_path: str | Path | None
+) -> tuple[list[float], list[float]] | None:
+    """Drawn column and row rules of a twelve-palace chart, or None for other tables and unsure matches.
+
+    Generic detection takes the arrows across the merged centre and notebook lines for rules, which moves cells
+    into the neighbouring palace.
+    """
+    if png_path is None or not resolved_box:
+        return None
+    try:
+        from .palace_grid import is_palace_layout, palace_grid_from_png
+    except ImportError:
+        return None
+    if not is_palace_layout(parser.n_rows, parser.n_cols, parser.cells):
+        return None
+    grid = palace_grid_from_png(png_path, resolved_box, *([table_box] if table_box and table_box != resolved_box else []))
+    if grid is None or grid["confidence"] < 0.85 or grid["weakest"] < 0.4:
+        return None
+    return grid["cols"], grid["rows"]
+
+
 def bind_html_table_cells(
     table_html: str,
     table_box: list[float] | None,
@@ -523,7 +545,13 @@ def bind_html_table_cells(
     cv_exact: dict[tuple[int, int, int, int], list[float]] = {}
     row_edges: list[float] = []
     col_edges: list[float] = []
-    if cv_table:
+    palace = _palace_edges(parser, table_box, resolved_table_box, png_path)
+    if palace:
+        col_edges, row_edges = palace
+        resolved_table_box = [col_edges[0], row_edges[0], col_edges[-1], row_edges[-1]]
+        if parser.table_id:
+            entries[parser.table_id].update(box=box_list_to_dict(resolved_table_box), bbox=resolved_table_box)
+    elif cv_table:
         raw_rows = list(cv_table.get("row_edges", []))
         raw_cols = list(cv_table.get("col_edges", []))
         rows_match = len(raw_rows) == n_rows + 1

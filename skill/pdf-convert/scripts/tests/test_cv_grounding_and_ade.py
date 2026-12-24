@@ -164,6 +164,39 @@ def test_c4_table_binding_guards_against_wrong_table_and_row_mismatch():
     assert all(tops2[i] < bots2[i] <= tops2[i + 1] + 1e-5 for i in range(5))
 
 
+def test_palace_chart_cells_follow_the_drawn_rules_despite_arrows_and_notebook_lines(tmp_path: Path):
+    # Uneven palaces, arrows across the merged center, and notebook lines running through the chart.
+    cols, rows = [200, 330, 480, 610, 780], [300, 420, 520, 650, 760]
+    img = np.full((1200, 1000, 3), 255, dtype=np.uint8)
+    for y in range(120, 1150, 57):
+        cv2.line(img, (60, y), (940, y), (190, 190, 190), 1)
+    for x in (cols[0], cols[1], cols[3], cols[4]):
+        cv2.line(img, (x, rows[0]), (x, rows[4]), (0, 0, 0), 3)
+    for y in (rows[0], rows[1], rows[3], rows[4]):
+        cv2.line(img, (cols[0], y), (cols[4], y), (0, 0, 0), 3)
+    for a, b in ((rows[0], rows[1]), (rows[3], rows[4])):
+        cv2.line(img, (cols[2], a), (cols[2], b), (0, 0, 0), 3)
+    for a, b in ((cols[0], cols[1]), (cols[3], cols[4])):
+        cv2.line(img, (a, rows[2]), (b, rows[2]), (0, 0, 0), 3)
+    cv2.arrowedLine(img, (cols[1] + 8, rows[1] + 8), (cols[3] - 8, rows[3] - 8), (0, 0, 200), 2)
+    cv2.arrowedLine(img, (cols[3] - 8, rows[1] + 40), (cols[1] + 8, rows[3] - 30), (200, 0, 0), 2)
+    png = tmp_path / "chart.png"
+    cv2.imwrite(str(png), img)
+
+    td = lambda i, extra="": f"<td id='0-{i}'{extra}>x</td>"
+    html = (
+        "<table id='0-1'><tr>" + "".join(td(i) for i in range(2, 6)) + "</tr><tr>" + td(6)
+        + td(7, " rowspan='2' colspan='2'") + td(8) + "</tr><tr>" + td(9) + td(10) + "</tr><tr>"
+        + "".join(td(i) for i in range(11, 15)) + "</tr></table>"
+    )
+    # The box given by the reader is loose, as it is in practice.
+    _, entries = ade_grounding.bind_html_table_cells(html, [0.17, 0.23, 0.81, 0.66], None, "0-0", 0, png_path=png)
+    want = {"0-2": (0, 0, 1, 1), "0-6": (1, 0, 1, 1), "0-7": (1, 1, 2, 2), "0-10": (2, 3, 1, 1), "0-13": (3, 2, 1, 1)}
+    for cid, (r, c, rs, cs) in want.items():
+        box = [cols[c] / 1000, rows[r] / 1200, cols[c + cs] / 1000, rows[r + rs] / 1200]
+        assert entries[cid]["bbox"] == pytest.approx(box, abs=0.006), cid
+
+
 def test_c6_watermark_ignored_and_decorative_border_rejected_and_2col_preserved(tmp_path: Path):
     # Light-gray watermark (gray=210) must create 0 visual blobs, while dark red stamp creates 1 blob
     img = np.full((1200, 900, 3), 255, dtype=np.uint8)
